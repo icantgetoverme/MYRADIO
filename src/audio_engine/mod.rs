@@ -1,6 +1,11 @@
 pub mod analyzer;
 pub mod dj_slot;
+pub mod hls_broadcaster;
 pub mod transition;
+
+pub use hls_broadcaster::{
+    default_sources, prune_hls_segments, spawn_broadcaster, BroadcasterHandle, NowPlayingEvent,
+};
 
 use std::f64::consts::PI;
 use std::io::Read;
