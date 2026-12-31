@@ -10,7 +10,7 @@ use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::json;
@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use url::Url;
 
 use crate::spotify_sync::importer::import_history_json;
-use crate::spotify_sync::SyncError;
+use crate::spotify_sync::{compute_expires_at, SyncError};
 
 use super::AppState;
 
@@ -361,8 +361,7 @@ pub async fn spotify_callback(
             .into_response();
     }
 
-    let expires_at = (Utc::now() + chrono::Duration::seconds(token.expires_in.max(0)))
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let expires_at = compute_expires_at(Utc::now(), token.expires_in);
 
     if let Err(err) = sqlx::query(
         "INSERT INTO oauth_tokens (provider, access_token, refresh_token, expires_at, updated_at) \

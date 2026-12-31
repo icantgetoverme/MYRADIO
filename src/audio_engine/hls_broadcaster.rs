@@ -34,6 +34,7 @@ const PCM_CHUNK_FRAMES: usize = 4_096;
 const PRUNE_EVERY_BYTES: usize = (SAMPLE_RATE as usize) * CHANNELS * std::mem::size_of::<f32>();
 const EVENT_CHANNEL_CAPACITY: usize = 32;
 const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const CMD_FULL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONSECUTIVE_MISSES: usize = 16;
 const FAILED_KEY_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_FAILED_KEYS: usize = 128;
@@ -551,15 +552,28 @@ async fn run_broadcaster_loop(
                 current_start_frame = 0;
                 current_announced = false;
             } else {
-                if !try_request_decoded(
+                match try_request_decoded(
                     &cmd_tx,
                     HashSet::new(),
                     None,
                     None,
                     &mut decode_in_flight,
-                    next_retry_at,
+                    &mut next_retry_at,
                 ) {
-                    break 'outer;
+                    SendOutcome::Closed => break 'outer,
+                    SendOutcome::Full => {
+                        debug!(
+                            backoff_ms = CMD_FULL_BACKOFF.as_millis() as u64,
+                            "prefetch command queue full; backing off before retry"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = current_tx.closed() => break 'outer,
+                            _ = tokio::time::sleep_until(next_retry_at) => {}
+                        }
+                        continue 'outer;
+                    }
+                    SendOutcome::Sent | SendOutcome::Deferred => {}
                 }
 
                 if decode_in_flight {
@@ -620,13 +634,14 @@ async fn run_broadcaster_loop(
         let a_meta = track_a.meta;
         let mut a_buf = track_a.buffer;
         if next.is_none() {
-            if !request_decoded_if_ready(
+            if request_decoded_if_ready(
                 &cmd_tx,
                 &a_meta,
                 &a_buf,
                 &mut decode_in_flight,
-                next_retry_at,
-            ) {
+                &mut next_retry_at,
+            ) == SendOutcome::Closed
+            {
                 break 'outer;
             }
         } else if let Some(track_b) = next.as_ref() {
@@ -695,13 +710,14 @@ async fn run_broadcaster_loop(
                             options.retry_backoff,
                         );
                     }
-                } else if !request_decoded_if_ready(
+                } else if request_decoded_if_ready(
                     &cmd_tx,
                     &a_meta,
                     &a_buf,
                     &mut decode_in_flight,
-                    next_retry_at,
-                ) {
+                    &mut next_retry_at,
+                ) == SendOutcome::Closed
+                {
                     break 'outer;
                 }
 
@@ -933,16 +949,24 @@ fn handle_prefetch_reply(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    Deferred,
+    Full,
+    Closed,
+}
+
 fn try_request_decoded(
     cmd_tx: &mpsc::Sender<PrefetchCommand>,
     active_keys: HashSet<String>,
     last_analyzed: Option<AnalyzedTrack>,
     last_seed: Option<(String, String)>,
     decode_in_flight: &mut bool,
-    next_retry_at: Instant,
-) -> bool {
-    if *decode_in_flight || Instant::now() < next_retry_at {
-        return true;
+    next_retry_at: &mut Instant,
+) -> SendOutcome {
+    if *decode_in_flight || Instant::now() < *next_retry_at {
+        return SendOutcome::Deferred;
     }
     match cmd_tx.try_send(PrefetchCommand::RequestDecoded {
         active_keys,
@@ -951,10 +975,13 @@ fn try_request_decoded(
     }) {
         Ok(()) => {
             *decode_in_flight = true;
-            true
+            SendOutcome::Sent
         }
-        Err(mpsc::error::TrySendError::Full(_)) => true,
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            *next_retry_at = Instant::now() + CMD_FULL_BACKOFF;
+            SendOutcome::Full
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
     }
 }
 
@@ -963,10 +990,10 @@ fn request_decoded_if_ready(
     a_meta: &PreparedTrack,
     a_buf: &TrackBuffer,
     decode_in_flight: &mut bool,
-    next_retry_at: Instant,
-) -> bool {
-    if *decode_in_flight || Instant::now() < next_retry_at {
-        return true;
+    next_retry_at: &mut Instant,
+) -> SendOutcome {
+    if *decode_in_flight || Instant::now() < *next_retry_at {
+        return SendOutcome::Deferred;
     }
     let mut active_keys = HashSet::with_capacity(2);
     active_keys.insert(a_meta.candidate.track_key.clone());
@@ -1848,48 +1875,88 @@ mod tests {
     }
 
     #[test]
-    fn try_request_decoded_only_sets_in_flight_on_ok_and_detects_closed() {
-        let now = Instant::now();
+    fn try_request_decoded_backs_off_on_full_and_detects_closed() {
+        let before = Instant::now();
+        let mut retry_at = before;
 
         let (full_tx, _full_rx) = mpsc::channel(1);
         full_tx
             .try_send(PrefetchCommand::MarkFailed("occupy".to_owned()))
             .expect("fill channel");
         let mut in_flight = false;
-        assert!(try_request_decoded(
-            &full_tx,
-            HashSet::new(),
-            None,
-            None,
-            &mut in_flight,
-            now
-        ));
-        assert!(!in_flight, "Full error must leave decode_in_flight false for retry");
+        assert_eq!(
+            try_request_decoded(
+                &full_tx,
+                HashSet::new(),
+                None,
+                None,
+                &mut in_flight,
+                &mut retry_at
+            ),
+            SendOutcome::Full
+        );
+        assert!(
+            !in_flight,
+            "Full error must leave decode_in_flight false for retry"
+        );
+        assert!(
+            retry_at >= before + CMD_FULL_BACKOFF,
+            "Full error must advance next_retry_at into the future to avoid busy-spinning"
+        );
+        assert_eq!(
+            try_request_decoded(
+                &full_tx,
+                HashSet::new(),
+                None,
+                None,
+                &mut in_flight,
+                &mut retry_at
+            ),
+            SendOutcome::Deferred,
+            "subsequent call before next_retry_at must defer without re-sending"
+        );
 
+        retry_at = Instant::now();
         let (open_tx, _open_rx) = mpsc::channel(1);
-        assert!(try_request_decoded(
-            &open_tx,
-            HashSet::new(),
-            None,
-            None,
-            &mut in_flight,
-            now
-        ));
+        assert_eq!(
+            try_request_decoded(
+                &open_tx,
+                HashSet::new(),
+                None,
+                None,
+                &mut in_flight,
+                &mut retry_at
+            ),
+            SendOutcome::Sent
+        );
         assert!(in_flight, "Ok(()) must set decode_in_flight true");
+        assert_eq!(
+            try_request_decoded(
+                &open_tx,
+                HashSet::new(),
+                None,
+                None,
+                &mut in_flight,
+                &mut retry_at
+            ),
+            SendOutcome::Deferred
+        );
 
         let (closed_tx, closed_rx) = mpsc::channel(1);
         drop(closed_rx);
         in_flight = false;
-        assert!(
-            !try_request_decoded(
+        retry_at = Instant::now();
+        assert_eq!(
+            try_request_decoded(
                 &closed_tx,
                 HashSet::new(),
                 None,
                 None,
                 &mut in_flight,
-                now
+                &mut retry_at
             ),
-            "Closed channel must return false so broadcaster exits cleanly"
+            SendOutcome::Closed,
+            "Closed channel must return Closed so broadcaster exits cleanly"
         );
         assert!(!in_flight);
     }

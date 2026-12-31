@@ -950,3 +950,110 @@ async fn root_and_static_assets_serve_player_ui() {
     let css = body_string(resp).await;
     assert!(!css.trim().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn binary_exits_gracefully_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("spotify_radio_sigterm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spotify-radio"))
+        .env("BIND_ADDR", "127.0.0.1:0")
+        .env("DATABASE_URL", "sqlite::memory:")
+        .env("ADMIN_TOKEN", "sigterm-test-token")
+        .env("LOCAL_MUSIC_DIR", dir.join("music"))
+        .env("HLS_DIR", dir.join("hls"))
+        .env("CACHE_DIR", dir.join("cache"))
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn spotify-radio binary");
+
+    let pid = child.id();
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut guard = ChildGuard(Some(child));
+
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader_handle = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut listening = false;
+    while Instant::now() < deadline {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match line_rx.recv_timeout(wait) {
+            Ok(line) if line.contains("spotify-radio web server listening") => {
+                listening = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(listening, "server did not log listening message before timeout");
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("invoke kill -TERM");
+    assert!(kill_status.success(), "failed to send SIGTERM");
+
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .expect("child present")
+            .try_wait()
+            .expect("try_wait child")
+        {
+            guard.0.take();
+            break status;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "spotify-radio did not exit promptly after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let mut saw_shutdown = false;
+    while let Ok(line) = line_rx.recv_timeout(Duration::from_millis(200)) {
+        if line.contains("shutting down spotify-radio") {
+            saw_shutdown = true;
+        }
+    }
+    let _ = reader_handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        exit_status.success(),
+        "expected graceful exit 0 on SIGTERM, got {exit_status}"
+    );
+    assert!(
+        saw_shutdown,
+        "expected graceful shutdown log line on SIGTERM"
+    );
+}

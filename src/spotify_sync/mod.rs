@@ -59,6 +59,17 @@ pub(crate) fn normalize_played_at(raw: &str) -> Result<String, SyncError> {
         .to_rfc3339_opts(SecondsFormat::AutoSi, true))
 }
 
+pub const MAX_TOKEN_TTL_SECS: i64 = 365 * 86_400;
+
+/// Computes a bounded UTC RFC 3339 expiration timestamp from an OAuth `expires_in` value (in seconds).
+pub fn compute_expires_at(now: DateTime<Utc>, expires_in: i64) -> String {
+    let clamped = expires_in.clamp(0, MAX_TOKEN_TTL_SECS);
+    let expires_at = chrono::Duration::try_seconds(clamped)
+        .and_then(|dur| now.checked_add_signed(dur))
+        .unwrap_or(now);
+    expires_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
 pub(crate) async fn insert_listen(
     tx: &mut Transaction<'_, Sqlite>,
     played_at: &str,
@@ -80,4 +91,33 @@ pub(crate) async fn insert_listen(
     .await?;
 
     Ok(result.rows_affected() == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_expires_at_clamps_extreme_and_negative_values_without_panicking() {
+        let base = DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let max_expected = "2027-12-31T00:00:00Z";
+        let base_expected = "2026-12-31T00:00:00Z";
+
+        assert_eq!(compute_expires_at(base, i64::MAX), max_expected);
+        assert_eq!(compute_expires_at(base, MAX_TOKEN_TTL_SECS + 10_000), max_expected);
+        assert_eq!(compute_expires_at(base, MAX_TOKEN_TTL_SECS), max_expected);
+        assert_eq!(compute_expires_at(base, i64::MIN), base_expected);
+        assert_eq!(compute_expires_at(base, -3_600), base_expected);
+        assert_eq!(compute_expires_at(base, 0), base_expected);
+        assert_eq!(compute_expires_at(base, 3_600), "2026-12-31T01:00:00Z");
+        assert!(DateTime::parse_from_rfc3339(&compute_expires_at(base, i64::MAX)).is_ok());
+
+        // Overflowing `now` falls back safely to `now` instead of panicking.
+        // (`MAX_UTC` has a >4-digit year so it is outside RFC 3339's 4-digit grammar.)
+        let near_max = DateTime::<Utc>::MAX_UTC;
+        let fallback = compute_expires_at(near_max, 3_600);
+        assert_eq!(fallback, near_max.to_rfc3339_opts(SecondsFormat::Secs, true));
+    }
 }

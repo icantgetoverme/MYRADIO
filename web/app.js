@@ -27,10 +27,14 @@
   const keyPill = document.getElementById("key-pill");
   const spotifyLink = document.getElementById("spotify-link");
 
+  const MAX_MEDIA_ERROR_RECOVERIES = 3;
+
   let hls = null;
   let wantsPlayback = false;
   let retryTimer = null;
   let retryDelayMs = 2000;
+  let mediaErrorRecoveries = 0;
+  let receivedSseEvent = false;
   let lastValidVolume = 0.85;
   let eventSource = null;
 
@@ -210,6 +214,7 @@
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
         retryDelayMs = 2000;
+        mediaErrorRecoveries = 0;
         if (!wantsPlayback) {
           return;
         }
@@ -225,16 +230,25 @@
           });
       });
 
+      if (window.Hls.Events.FRAG_BUFFERED) {
+        hls.on(window.Hls.Events.FRAG_BUFFERED, () => {
+          mediaErrorRecoveries = 0;
+        });
+      }
+
       hls.on(window.Hls.Events.ERROR, (_event, detail) => {
         if (!detail || !detail.fatal) {
           return;
         }
         if (detail.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-          return;
+          if (mediaErrorRecoveries < MAX_MEDIA_ERROR_RECOVERIES) {
+            mediaErrorRecoveries += 1;
+            hls.recoverMediaError();
+            return;
+          }
         }
         destroyHls();
-        updatePlayIcons(false);
+        updatePlayIcons(wantsPlayback);
         scheduleStreamRetry();
       });
 
@@ -253,7 +267,7 @@
           setStatus("Lecture en direct");
         })
         .catch(() => {
-          updatePlayIcons(false);
+          updatePlayIcons(wantsPlayback);
           scheduleStreamRetry();
         });
       return;
@@ -266,6 +280,7 @@
 
   function pauseStream() {
     wantsPlayback = false;
+    mediaErrorRecoveries = 0;
     clearRetry();
     destroyHls();
     audio.pause();
@@ -320,7 +335,7 @@
 
   audio.addEventListener("error", () => {
     if (wantsPlayback && !hls) {
-      updatePlayIcons(false);
+      updatePlayIcons(true);
       scheduleStreamRetry();
     }
   });
@@ -328,10 +343,13 @@
   async function fetchInitialNowPlaying() {
     try {
       const response = await fetch(NOW_PLAYING_URL, { cache: "no-store" });
-      if (!response.ok) {
+      if (!response.ok || receivedSseEvent) {
         return;
       }
       const data = await response.json();
+      if (receivedSseEvent) {
+        return;
+      }
       renderTrack(data);
     } catch {
       // SSE reconnect will keep trying silently.
@@ -352,6 +370,7 @@
       setLiveState(true);
       try {
         const data = JSON.parse(event.data);
+        receivedSseEvent = true;
         renderTrack(data);
       } catch {
         // Ignore malformed payloads.

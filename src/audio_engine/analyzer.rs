@@ -3,8 +3,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -15,11 +17,15 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use super::{
-    drain_capped_stderr, sanitize_sample, wait_child_with_timeout, AudioAnalysis, Biquad,
-    EngineError, TrackBuffer, CHANNELS, SAMPLE_RATE,
+    drain_capped_stderr, sanitize_sample, AudioAnalysis, Biquad, EngineError, TrackBuffer,
+    CHANNELS, SAMPLE_RATE,
 };
 
+pub const MAX_DECODED_SECS: usize = 15 * 60;
+pub const MAX_DECODED_SAMPLES: usize = MAX_DECODED_SECS * SAMPLE_RATE as usize * CHANNELS;
+
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
+const FFMPEG_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const LUFS_FLOOR: f64 = -70.0;
 const ABSOLUTE_GATE_LUFS: f64 = -70.0;
 const RELATIVE_GATE_OFFSET_LU: f64 = 10.0;
@@ -146,7 +152,26 @@ pub fn analyze_samples(samples: &[f32], sample_rate: u32, channels: usize) -> Au
     }
 }
 
+fn max_source_frames(src_rate: u32, max_decoded_samples: usize) -> usize {
+    let max_out_frames = max_decoded_samples / CHANNELS;
+    if src_rate == 0 || src_rate >= SAMPLE_RATE {
+        // Never hold more raw stereo samples than `max_decoded_samples`, preventing
+        // high-rate inputs (e.g. 96 kHz) from spiking RAM before resampling.
+        max_out_frames
+    } else {
+        // Scale down for lower sample rates so resampling to SAMPLE_RATE cannot expand past the cap.
+        ((max_out_frames as u128 * src_rate as u128) / SAMPLE_RATE as u128) as usize
+    }
+}
+
 fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>, EngineError> {
+    decode_with_symphonia_capped(path, MAX_DECODED_SAMPLES)
+}
+
+fn decode_with_symphonia_capped(
+    path: &Path,
+    max_decoded_samples: usize,
+) -> Result<Vec<f32>, EngineError> {
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -214,6 +239,14 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>, EngineError> {
             continue;
         }
 
+        let src_frames_so_far = stereo_out.len() / CHANNELS;
+        let max_raw_frames = max_source_frames(src_rate, max_decoded_samples);
+        if frames > max_raw_frames.saturating_sub(src_frames_so_far) {
+            return Err(EngineError::Decode(format!(
+                "decoded audio exceeds maximum limit of {max_decoded_samples} stereo samples ({max_raw_frames} source frames at {src_rate} Hz)"
+            )));
+        }
+
         let needed_samples = frames * ch;
         let needs_alloc = sample_buf
             .as_ref()
@@ -240,13 +273,111 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>, EngineError> {
     }
 
     if src_rate != SAMPLE_RATE && src_rate > 0 {
-        Ok(resample_stereo_linear(&stereo_out, src_rate, SAMPLE_RATE))
+        let resampled = resample_stereo_linear(&stereo_out, src_rate, SAMPLE_RATE);
+        if resampled.len() > max_decoded_samples {
+            return Err(EngineError::Decode(format!(
+                "resampled audio exceeds maximum limit of {max_decoded_samples} stereo samples"
+            )));
+        }
+        Ok(resampled)
     } else {
         Ok(stereo_out)
     }
 }
 
+enum FfmpegReadError {
+    LimitExceeded,
+    Io(std::io::Error),
+}
+
+enum FfmpegWaitOutcome {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    LimitExceeded,
+}
+
+fn read_capped_f32le<R: Read>(
+    mut reader: R,
+    max_samples: usize,
+    limit_exceeded: &AtomicBool,
+) -> Result<Vec<f32>, FfmpegReadError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut rem = [0u8; 4];
+    let mut rem_len = 0usize;
+
+    loop {
+        let n = reader.read(&mut buf).map_err(FfmpegReadError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        if rem_len > 0 {
+            let take = (4 - rem_len).min(n);
+            rem[rem_len..rem_len + take].copy_from_slice(&buf[..take]);
+            rem_len += take;
+            offset = take;
+            if rem_len == 4 {
+                if out.len() >= max_samples {
+                    limit_exceeded.store(true, Ordering::Release);
+                    return Err(FfmpegReadError::LimitExceeded);
+                }
+                out.push(sanitize_sample(f32::from_le_bytes(rem)));
+                rem_len = 0;
+            }
+        }
+        let (chunks, tail) = buf[offset..n].as_chunks::<4>();
+        if chunks.len() > max_samples.saturating_sub(out.len()) {
+            limit_exceeded.store(true, Ordering::Release);
+            return Err(FfmpegReadError::LimitExceeded);
+        }
+        out.reserve(chunks.len());
+        for &chunk in chunks {
+            out.push(sanitize_sample(f32::from_le_bytes(chunk)));
+        }
+        if !tail.is_empty() {
+            rem[..tail.len()].copy_from_slice(tail);
+            rem_len = tail.len();
+        }
+    }
+    let aligned_len = out.len() - (out.len() % CHANNELS);
+    out.truncate(aligned_len);
+    Ok(out)
+}
+
+fn wait_ffmpeg_with_limit(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    limit_exceeded: &AtomicBool,
+) -> Result<FfmpegWaitOutcome, std::io::Error> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if limit_exceeded.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(FfmpegWaitOutcome::LimitExceeded);
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(FfmpegWaitOutcome::Exited(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(FfmpegWaitOutcome::TimedOut);
+        }
+        thread::sleep(FFMPEG_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
 fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, EngineError> {
+    decode_with_ffmpeg_capped(path, MAX_DECODED_SAMPLES)
+}
+
+fn decode_with_ffmpeg_capped(
+    path: &Path,
+    max_decoded_samples: usize,
+) -> Result<Vec<f32>, EngineError> {
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
@@ -266,52 +397,22 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, EngineError> {
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| EngineError::Decode("failed to capture ffmpeg stdout".to_string()))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(EngineError::Decode("failed to capture ffmpeg stdout".to_string()));
+    };
     let stderr_handle = child.stderr.take().map(drain_capped_stderr);
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let reader_exceeded = Arc::clone(&limit_exceeded);
 
     // Stream raw f32le bytes directly into Vec<f32> (carrying partial 4-byte frames across reads)
     // to avoid holding both the raw byte stdout and decoded float buffer in RAM on e2-micro.
-    let stdout_handle = thread::spawn(move || -> Result<Vec<f32>, std::io::Error> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 16 * 1024];
-        let mut rem = [0u8; 4];
-        let mut rem_len = 0usize;
-
-        loop {
-            let n = stdout.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let mut offset = 0usize;
-            if rem_len > 0 {
-                let take = (4 - rem_len).min(n);
-                rem[rem_len..rem_len + take].copy_from_slice(&buf[..take]);
-                rem_len += take;
-                offset = take;
-                if rem_len == 4 {
-                    out.push(sanitize_sample(f32::from_le_bytes(rem)));
-                    rem_len = 0;
-                }
-            }
-            let (chunks, tail) = buf[offset..n].as_chunks::<4>();
-            out.reserve(chunks.len());
-            for &chunk in chunks {
-                out.push(sanitize_sample(f32::from_le_bytes(chunk)));
-            }
-            if !tail.is_empty() {
-                rem[..tail.len()].copy_from_slice(tail);
-                rem_len = tail.len();
-            }
-        }
-        let aligned_len = out.len() - (out.len() % CHANNELS);
-        out.truncate(aligned_len);
-        Ok(out)
+    let stdout_handle = thread::spawn(move || {
+        read_capped_f32le(stdout, max_decoded_samples, &reader_exceeded)
     });
 
-    let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+    let wait_outcome = wait_ffmpeg_with_limit(&mut child, FFMPEG_TIMEOUT, &limit_exceeded)?;
     let decoded = stdout_handle
         .join()
         .map_err(|_| EngineError::Decode("ffmpeg stdout reader panicked".to_string()))?;
@@ -319,24 +420,35 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, EngineError> {
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
-    let Some(exit_status) = status else {
-        return Err(EngineError::Decode(format!(
+    match wait_outcome {
+        FfmpegWaitOutcome::LimitExceeded => Err(EngineError::Decode(format!(
+            "ffmpeg decoded audio exceeds maximum limit of {max_decoded_samples} stereo samples"
+        ))),
+        FfmpegWaitOutcome::TimedOut => Err(EngineError::Decode(format!(
             "ffmpeg timed out after {}s",
             FFMPEG_TIMEOUT.as_secs()
-        )));
-    };
-
-    if !exit_status.success() {
-        return Err(EngineError::Decode(format!(
-            "ffmpeg exited with {exit_status}: {stderr}"
-        )));
+        ))),
+        FfmpegWaitOutcome::Exited(exit_status) => {
+            let out = match decoded {
+                Ok(out) => out,
+                Err(FfmpegReadError::LimitExceeded) => {
+                    return Err(EngineError::Decode(format!(
+                        "ffmpeg decoded audio exceeds maximum limit of {max_decoded_samples} stereo samples"
+                    )));
+                }
+                Err(FfmpegReadError::Io(err)) => return Err(EngineError::Io(err)),
+            };
+            if !exit_status.success() {
+                return Err(EngineError::Decode(format!(
+                    "ffmpeg exited with {exit_status}: {stderr}"
+                )));
+            }
+            if out.len() < CHANNELS {
+                return Err(EngineError::Decode("ffmpeg returned empty PCM".to_string()));
+            }
+            Ok(out)
+        }
     }
-
-    let out = decoded?;
-    if out.len() < CHANNELS {
-        return Err(EngineError::Decode("ffmpeg returned empty PCM".to_string()));
-    }
-    Ok(out)
 }
 
 pub(crate) fn resample_stereo_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
@@ -950,5 +1062,157 @@ fn find_best_exit_bar(
     match best {
         Some(c) => (Some(c.start_secs), Some(c.end_secs)),
         None => (None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn write_stereo_wav(path: &Path, sample_rate: u32, frames: usize) {
+        let data_bytes = (frames * CHANNELS * 2) as u32;
+        let byte_rate = sample_rate * (CHANNELS as u32) * 2;
+        let block_align = (CHANNELS * 2) as u16;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((2.0 * PI * 440.0 * i as f64) / f64::from(sample_rate)).sin() * 0.2;
+            let q = (s.clamp(-1.0, 1.0) * i16::MAX as f64) as i16;
+            buf.extend_from_slice(&q.to_le_bytes());
+            buf.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(path, buf).expect("write test wav");
+    }
+
+    struct ChunkedReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.data.len().saturating_sub(self.pos);
+            let n = remaining.min(self.chunk_size).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn max_source_frames_bounds_high_and_low_sample_rates() {
+        let max_out_frames = MAX_DECODED_SAMPLES / CHANNELS;
+        assert_eq!(MAX_DECODED_SECS, 900);
+        assert_eq!(max_out_frames, 900 * SAMPLE_RATE as usize);
+        assert_eq!(max_source_frames(SAMPLE_RATE, MAX_DECODED_SAMPLES), max_out_frames);
+        // High-rate sources (e.g. 96 kHz) must stay bounded to max_out_frames before resampling.
+        assert_eq!(max_source_frames(96_000, MAX_DECODED_SAMPLES), max_out_frames);
+        assert_eq!(max_source_frames(0, MAX_DECODED_SAMPLES), max_out_frames);
+        // Low-rate sources scale down so resampling up to SAMPLE_RATE cannot exceed the cap.
+        let at_8k = max_source_frames(8_000, MAX_DECODED_SAMPLES);
+        assert_eq!(at_8k, (max_out_frames as u128 * 8_000 / SAMPLE_RATE as u128) as usize);
+        assert!(at_8k < max_out_frames);
+    }
+
+    #[test]
+    fn read_capped_f32le_enforces_exact_cap_across_partial_reads() {
+        let samples = [0.25f32, -0.25, 0.5, -0.5];
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let exceeded = AtomicBool::new(false);
+        let ok = read_capped_f32le(
+            ChunkedReader {
+                data: bytes.clone(),
+                pos: 0,
+                chunk_size: 3,
+            },
+            samples.len(),
+            &exceeded,
+        )
+        .ok()
+        .expect("exact cap should succeed");
+        assert_eq!(ok, samples);
+        assert!(!exceeded.load(Ordering::Acquire));
+
+        let exceeded = AtomicBool::new(false);
+        let err = read_capped_f32le(
+            ChunkedReader {
+                data: bytes,
+                pos: 0,
+                chunk_size: 3,
+            },
+            samples.len() - 2,
+            &exceeded,
+        );
+        assert!(matches!(err, Err(FfmpegReadError::LimitExceeded)));
+        assert!(exceeded.load(Ordering::Acquire));
+
+        // Empty input at cap=0 returns Ok(empty) without tripping limit.
+        let exceeded = AtomicBool::new(false);
+        let empty = read_capped_f32le(Cursor::new(Vec::<u8>::new()), 0, &exceeded)
+            .ok()
+            .expect("empty stream should succeed");
+        assert!(empty.is_empty());
+        assert!(!exceeded.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn symphonia_and_ffmpeg_reject_oversized_streams_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotify_radio_analyzer_cap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let wav_44k = dir.join("tone_44k.wav");
+        let frames_44k = 4_410usize;
+        write_stereo_wav(&wav_44k, SAMPLE_RATE, frames_44k);
+
+        let exact_cap = frames_44k * CHANNELS;
+        let ok_sym = decode_with_symphonia_capped(&wav_44k, exact_cap).expect("symphonia fits cap");
+        assert_eq!(ok_sym.len(), exact_cap);
+        let err_sym = decode_with_symphonia_capped(&wav_44k, exact_cap - 2);
+        assert!(matches!(err_sym, Err(EngineError::Decode(_))));
+
+        // 96 kHz file with 4,000 raw frames (3,675 frames after resampling to 44.1 kHz):
+        // cap at 3,800 frames (7,600 samples) must reject on raw source frames BEFORE resampling.
+        let wav_96k = dir.join("tone_96k.wav");
+        write_stereo_wav(&wav_96k, 96_000, 4_000);
+        let err_96k = decode_with_symphonia_capped(&wav_96k, 3_800 * CHANNELS);
+        assert!(matches!(err_96k, Err(EngineError::Decode(_))));
+
+        // Verify ffmpeg enforces the cap and terminates cleanly without hanging.
+        let wav_long = dir.join("tone_long.wav");
+        write_stereo_wav(&wav_long, SAMPLE_RATE, SAMPLE_RATE as usize); // 1 second
+        let ok_ff = decode_with_ffmpeg_capped(&wav_long, SAMPLE_RATE as usize * CHANNELS)
+            .expect("ffmpeg fits cap");
+        assert_eq!(ok_ff.len(), SAMPLE_RATE as usize * CHANNELS);
+
+        let start = Instant::now();
+        let err_ff = decode_with_ffmpeg_capped(&wav_long, 2_048);
+        assert!(matches!(err_ff, Err(EngineError::Decode(_))));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "ffmpeg should be killed promptly when cap is exceeded"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

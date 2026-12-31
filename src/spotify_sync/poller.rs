@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use sqlx::SqlitePool;
@@ -9,7 +9,10 @@ use tokio::time::MissedTickBehavior;
 use crate::config::Config;
 
 use super::importer::ImportStats;
-use super::{insert_listen, non_empty_trimmed, normalize_played_at, parse_spotify_track_uri, SyncError};
+use super::{
+    compute_expires_at, insert_listen, non_empty_trimmed, normalize_played_at,
+    parse_spotify_track_uri, SyncError,
+};
 
 const DEFAULT_API_BASE_URL: &str = "https://api.spotify.com";
 const DEFAULT_AUTH_BASE_URL: &str = "https://accounts.spotify.com";
@@ -332,8 +335,7 @@ async fn refresh_spotify_token(
     let new_refresh_token = non_empty_trimmed(refreshed.refresh_token.as_deref())
         .unwrap_or(current_refresh_token)
         .to_owned();
-    let new_expires_at = (Utc::now() + chrono::Duration::seconds(refreshed.expires_in.max(0)))
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let new_expires_at = compute_expires_at(Utc::now(), refreshed.expires_in);
 
     sqlx::query(
         "UPDATE oauth_tokens \
