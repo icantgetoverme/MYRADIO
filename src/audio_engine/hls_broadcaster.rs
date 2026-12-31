@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, Command};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -21,7 +21,7 @@ use crate::audio_sources::identity;
 use crate::audio_sources::local::LocalLibrarySource;
 use crate::audio_sources::{AudioSource, ResolvedAudio};
 use crate::config::Config;
-use crate::radio_brain::{discovery, mood, selector, AnalyzedTrack, CandidateTrack};
+use crate::radio_brain::{discovery, selector, AnalyzedTrack, CandidateTrack};
 
 use super::{analyzer, sanitize_sample, transition, AudioAnalysis, EngineError, TrackBuffer, CHANNELS, SAMPLE_RATE};
 
@@ -101,7 +101,6 @@ struct PreparedTrack {
     candidate: CandidateTrack,
     resolved: ResolvedAudio,
     spotify_url: Option<String>,
-    cached_analysis: Option<AnalyzedTrack>,
 }
 
 struct LoadedTrack {
@@ -110,27 +109,36 @@ struct LoadedTrack {
 }
 
 #[derive(Debug, FromRow)]
-struct CachedAnalysisRow {
-    track_key: String,
-    bpm: Option<f64>,
-    key_camelot: Option<String>,
-}
-
-#[derive(Debug, FromRow)]
 struct SeedTrackRow {
     artist: String,
     title: String,
 }
 
-#[derive(Debug, FromRow)]
-struct FallbackTrackRow {
-    track_key: String,
-    title: String,
-    artist: String,
-    spotify_url: Option<String>,
-    cover_url: Option<String>,
-    isrc: Option<String>,
+enum PrefetchCommand {
+    /// Fetch and decode the next track, sending it over the bounded reply channel.
+    RequestDecoded {
+        active_keys: HashSet<String>,
+        last_analyzed: Option<AnalyzedTrack>,
+        last_seed: Option<(String, String)>,
+    },
+    /// Player already holds 2 decoded buffers; only populate slot 3 metadata + disk path.
+    PrepareSlot {
+        active_keys: HashSet<String>,
+        last_analyzed: Option<AnalyzedTrack>,
+        last_seed: Option<(String, String)>,
+    },
+    /// Record a candidate that failed during transition rendering.
+    MarkFailed(String),
 }
+
+enum PrefetchReply {
+    Decoded(Box<LoadedTrack>),
+    Unavailable,
+}
+
+const PREFETCH_CMD_CAPACITY: usize = 8;
+const PREFETCH_REPLY_CAPACITY: usize = 1;
+const QUEUED_METADATA_SLOTS: usize = LOOKAHEAD_TARGET.saturating_sub(2);
 
 struct FailedKeyCache {
     entries: HashMap<String, StdInstant>,
@@ -488,6 +496,502 @@ async fn run_broadcaster_loop(
         warn!(dir = %hls_dir.display(), error = %err, "failed to create HLS directory");
     }
 
+    let (cmd_tx, cmd_rx) = mpsc::channel(PREFETCH_CMD_CAPACITY);
+    let (reply_tx, mut reply_rx) = mpsc::channel(PREFETCH_REPLY_CAPACITY);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    let worker_handle = tokio::spawn(run_lookahead_worker(
+        pool.clone(),
+        config,
+        sources,
+        options.clone(),
+        cmd_rx,
+        reply_tx,
+        cancel_rx,
+    ));
+
+    // Player holds strictly <= 2 decoded TrackBuffers (`current` and `next`/`pending_transition`),
+    // while the background worker holds only metadata + disk path for lookahead slot 3.
+    let mut current: Option<LoadedTrack> = None;
+    let mut next: Option<LoadedTrack> = None;
+    let mut current_start_frame: usize = 0;
+    let mut current_announced = false;
+    let mut decode_in_flight = false;
+    let mut next_retry_at = Instant::now();
+    let mut ffmpeg: Option<FfmpegSession> = None;
+
+    'outer: while !current_tx.is_closed() {
+        if next.is_none() && decode_in_flight {
+            if let Ok(reply) = reply_rx.try_recv() {
+                handle_prefetch_reply(
+                    reply,
+                    &mut decode_in_flight,
+                    &mut next,
+                    &mut next_retry_at,
+                    options.retry_backoff,
+                );
+            }
+        }
+
+        if current.is_none() {
+            if let Some(loaded) = next.take() {
+                current = Some(loaded);
+                current_start_frame = 0;
+                current_announced = false;
+            } else {
+                let now = Instant::now();
+                if !decode_in_flight && now >= next_retry_at {
+                    let _ = cmd_tx.try_send(PrefetchCommand::RequestDecoded {
+                        active_keys: HashSet::new(),
+                        last_analyzed: None,
+                        last_seed: None,
+                    });
+                    decode_in_flight = true;
+                }
+
+                if decode_in_flight {
+                    tokio::select! {
+                        biased;
+                        _ = current_tx.closed() => break 'outer,
+                        maybe_reply = reply_rx.recv() => {
+                            match maybe_reply {
+                                Some(reply) => handle_prefetch_reply(
+                                    reply,
+                                    &mut decode_in_flight,
+                                    &mut next,
+                                    &mut next_retry_at,
+                                    options.retry_backoff,
+                                ),
+                                None => break 'outer,
+                            }
+                        }
+                    }
+                } else {
+                    debug!(
+                        backoff_ms = options.retry_backoff.as_millis() as u64,
+                        "no playable track available; backing off before retry"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = current_tx.closed() => break 'outer,
+                        _ = tokio::time::sleep_until(next_retry_at) => {}
+                    }
+                }
+                continue 'outer;
+            }
+        }
+
+        if ffmpeg.is_none() {
+            match FfmpegSession::spawn(&options.ffmpeg_bin, &hls_dir) {
+                Ok(session) => {
+                    info!(hls_dir = %hls_dir.display(), "spawned ffmpeg HLS encoder");
+                    ffmpeg = Some(session);
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to spawn ffmpeg HLS encoder; retrying after backoff");
+                    tokio::select! {
+                        biased;
+                        _ = current_tx.closed() => break 'outer,
+                        _ = tokio::time::sleep(options.retry_backoff) => {}
+                    }
+                    continue 'outer;
+                }
+            }
+        }
+
+        let track_a = current.take().expect("checked current.is_some()");
+        if !current_announced {
+            announce_track(&pool, &track_a, &events_tx, &current_tx).await;
+        }
+
+        if next.is_none() {
+            request_decoded_if_ready(
+                &cmd_tx,
+                &track_a,
+                &mut decode_in_flight,
+                next_retry_at,
+            );
+        } else if let Some(track_b) = next.as_ref() {
+            send_prepare_slot(&cmd_tx, &track_a, track_b);
+        }
+
+        let a_meta = track_a.meta;
+        let mut a_buf = track_a.buffer;
+        let a_total_frames = a_buf.samples.len() / a_buf.channels.max(1);
+        let mut a_cursor = current_start_frame.min(a_total_frames);
+        let mut target_a_end = a_total_frames;
+        let mut pending_transition: Option<(PreparedTrack, TrackBuffer, super::TransitionPlan)> =
+            None;
+
+        if let Some(track_b) = next.take() {
+            match prepare_transition_for_cursor(
+                a_buf,
+                track_b,
+                a_cursor,
+                a_total_frames,
+                &a_meta,
+                &cmd_tx,
+            )
+            .await
+            {
+                TransitionPrep::Ready {
+                    a_buf: returned_a,
+                    b_meta,
+                    b_buf,
+                    plan,
+                } => {
+                    a_buf = returned_a;
+                    target_a_end = plan.a_body_end_frame.clamp(a_cursor, a_total_frames);
+                    pending_transition = Some((b_meta, b_buf, plan));
+                }
+                TransitionPrep::KeepNext {
+                    a_buf: returned_a,
+                    track_b,
+                } => {
+                    a_buf = returned_a;
+                    next = Some(track_b);
+                }
+                TransitionPrep::SkipB { a_buf: returned_a } => {
+                    a_buf = returned_a;
+                }
+                TransitionPrep::Panicked => {
+                    current = None;
+                    current_start_frame = 0;
+                    current_announced = false;
+                    continue 'outer;
+                }
+            }
+        }
+
+        // Stream Track A chunk-by-chunk immediately while prefetching/decoding Track B concurrently.
+        while a_cursor < target_a_end {
+            if current_tx.is_closed() {
+                break 'outer;
+            }
+
+            if next.is_none() && pending_transition.is_none() {
+                if decode_in_flight {
+                    if let Ok(reply) = reply_rx.try_recv() {
+                        handle_prefetch_reply(
+                            reply,
+                            &mut decode_in_flight,
+                            &mut next,
+                            &mut next_retry_at,
+                            options.retry_backoff,
+                        );
+                    }
+                } else if Instant::now() >= next_retry_at {
+                    let mut active_keys = HashSet::with_capacity(2);
+                    active_keys.insert(a_meta.candidate.track_key.clone());
+                    let _ = cmd_tx.try_send(PrefetchCommand::RequestDecoded {
+                        active_keys,
+                        last_analyzed: Some(AnalyzedTrack {
+                            track_key: a_meta.candidate.track_key.clone(),
+                            bpm: a_buf.analysis.bpm,
+                            key_camelot: a_buf.analysis.key_camelot.clone(),
+                        }),
+                        last_seed: Some((
+                            a_meta.candidate.artist.clone(),
+                            a_meta.candidate.title.clone(),
+                        )),
+                    });
+                    decode_in_flight = true;
+                }
+
+                if let Some(track_b) = next.take() {
+                    let mut active_keys = HashSet::with_capacity(2);
+                    active_keys.insert(a_meta.candidate.track_key.clone());
+                    active_keys.insert(track_b.meta.candidate.track_key.clone());
+                    let _ = cmd_tx.try_send(PrefetchCommand::PrepareSlot {
+                        active_keys,
+                        last_analyzed: Some(analyzed_from_loaded(&track_b)),
+                        last_seed: Some((
+                            track_b.meta.candidate.artist.clone(),
+                            track_b.meta.candidate.title.clone(),
+                        )),
+                    });
+
+                    match prepare_transition_for_cursor(
+                        a_buf,
+                        track_b,
+                        a_cursor,
+                        a_total_frames,
+                        &a_meta,
+                        &cmd_tx,
+                    )
+                    .await
+                    {
+                        TransitionPrep::Ready {
+                            a_buf: returned_a,
+                            b_meta,
+                            b_buf,
+                            plan,
+                        } => {
+                            a_buf = returned_a;
+                            target_a_end = plan.a_body_end_frame.clamp(a_cursor, a_total_frames);
+                            pending_transition = Some((b_meta, b_buf, plan));
+                            if a_cursor >= target_a_end {
+                                break;
+                            }
+                        }
+                        TransitionPrep::KeepNext {
+                            a_buf: returned_a,
+                            track_b,
+                        } => {
+                            a_buf = returned_a;
+                            next = Some(track_b);
+                        }
+                        TransitionPrep::SkipB { a_buf: returned_a } => {
+                            a_buf = returned_a;
+                        }
+                        TransitionPrep::Panicked => {
+                            current = None;
+                            current_start_frame = 0;
+                            current_announced = false;
+                            continue 'outer;
+                        }
+                    }
+                }
+            }
+
+            let chunk_end = (a_cursor + PCM_CHUNK_FRAMES).min(target_a_end);
+            let chunk = slice_stereo(&a_buf, a_cursor, chunk_end);
+            if !write_or_restart_ffmpeg(&mut ffmpeg, chunk, &options, &hls_dir, &current_tx).await {
+                break 'outer;
+            }
+            if ffmpeg.is_none() {
+                if let Some((b_meta, b_buf, _plan)) = pending_transition.take() {
+                    drop(a_buf);
+                    current = Some(LoadedTrack {
+                        meta: b_meta,
+                        buffer: b_buf,
+                    });
+                    current_start_frame = 0;
+                    current_announced = false;
+                } else if let Some(track_b) = next.take() {
+                    drop(a_buf);
+                    current = Some(track_b);
+                    current_start_frame = 0;
+                    current_announced = false;
+                } else {
+                    current = Some(LoadedTrack {
+                        meta: a_meta,
+                        buffer: a_buf,
+                    });
+                    current_start_frame = a_cursor;
+                    current_announced = true;
+                }
+                continue 'outer;
+            }
+            a_cursor = chunk_end;
+        }
+
+        // Release Track A's PCM buffer before announcing or writing the transition PCM.
+        drop(a_buf);
+
+        if let Some((b_meta, b_buf, plan)) = pending_transition.take() {
+            let track_b = LoadedTrack {
+                meta: b_meta,
+                buffer: b_buf,
+            };
+            announce_track(&pool, &track_b, &events_tx, &current_tx).await;
+
+            if !write_or_restart_ffmpeg(
+                &mut ffmpeg,
+                &plan.transition_pcm,
+                &options,
+                &hls_dir,
+                &current_tx,
+            )
+            .await
+            {
+                break 'outer;
+            }
+            if ffmpeg.is_none() {
+                // Track B was already announced; restart cleanly from frame 0 without re-announcing.
+                current = Some(track_b);
+                current_start_frame = 0;
+                current_announced = true;
+                continue 'outer;
+            }
+
+            let b_total_frames = track_b.buffer.samples.len() / track_b.buffer.channels.max(1);
+            current = Some(track_b);
+            current_start_frame = plan.b_body_start_frame.min(b_total_frames);
+            current_announced = true;
+        } else if let Some(track_b) = next.take() {
+            current = Some(track_b);
+            current_start_frame = 0;
+            current_announced = false;
+        } else {
+            current = None;
+            current_start_frame = 0;
+            current_announced = false;
+        }
+    }
+
+    let _ = cancel_tx.send(true);
+    drop(cmd_tx);
+    worker_handle.abort();
+    let _ = worker_handle.await;
+
+    if let Some(session) = ffmpeg.take() {
+        let _ = session.abort().await;
+    }
+    prune_segments_async(&hls_dir, options.max_segments).await;
+}
+
+enum TransitionPrep {
+    Ready {
+        a_buf: TrackBuffer,
+        b_meta: PreparedTrack,
+        b_buf: TrackBuffer,
+        plan: super::TransitionPlan,
+    },
+    KeepNext {
+        a_buf: TrackBuffer,
+        track_b: LoadedTrack,
+    },
+    SkipB {
+        a_buf: TrackBuffer,
+    },
+    Panicked,
+}
+
+async fn prepare_transition_for_cursor(
+    a_buf: TrackBuffer,
+    track_b: LoadedTrack,
+    a_cursor: usize,
+    a_total_frames: usize,
+    a_meta: &PreparedTrack,
+    cmd_tx: &mpsc::Sender<PrefetchCommand>,
+) -> TransitionPrep {
+    let b_meta = track_b.meta;
+    let b_buf = track_b.buffer;
+    let render_res = tokio::task::spawn_blocking(move || {
+        let res = transition::render_transition(&a_buf, &b_buf, None);
+        (a_buf, b_buf, res)
+    })
+    .await;
+
+    match render_res {
+        Ok((a_buf, b_buf, Ok(plan))) => {
+            if a_cursor <= plan.a_body_end_frame && a_cursor <= a_total_frames {
+                TransitionPrep::Ready {
+                    a_buf,
+                    b_meta,
+                    b_buf,
+                    plan,
+                }
+            } else {
+                // Track B arrived after Track A passed its planned exit bar; finish A cleanly
+                // and start B from frame 0 with no rewind or glitch.
+                TransitionPrep::KeepNext {
+                    a_buf,
+                    track_b: LoadedTrack {
+                        meta: b_meta,
+                        buffer: b_buf,
+                    },
+                }
+            }
+        }
+        Ok((a_buf, _b_buf, Err(err))) => {
+            warn!(
+                track_a = %a_meta.candidate.track_key,
+                track_b = %b_meta.candidate.track_key,
+                error = %err,
+                "transition render failed; skipping candidate B"
+            );
+            let _ = cmd_tx.try_send(PrefetchCommand::MarkFailed(b_meta.candidate.track_key));
+            TransitionPrep::SkipB { a_buf }
+        }
+        Err(err) => {
+            warn!(
+                track_a = %a_meta.candidate.track_key,
+                track_b = %b_meta.candidate.track_key,
+                error = %err,
+                "transition worker task panicked; skipping candidate B"
+            );
+            let _ = cmd_tx.try_send(PrefetchCommand::MarkFailed(b_meta.candidate.track_key));
+            TransitionPrep::Panicked
+        }
+    }
+}
+
+fn handle_prefetch_reply(
+    reply: PrefetchReply,
+    decode_in_flight: &mut bool,
+    next: &mut Option<LoadedTrack>,
+    next_retry_at: &mut Instant,
+    retry_backoff: Duration,
+) {
+    *decode_in_flight = false;
+    match reply {
+        PrefetchReply::Decoded(loaded) => {
+            *next = Some(*loaded);
+        }
+        PrefetchReply::Unavailable => {
+            *next_retry_at = Instant::now() + retry_backoff;
+        }
+    }
+}
+
+fn request_decoded_if_ready(
+    cmd_tx: &mpsc::Sender<PrefetchCommand>,
+    track_a: &LoadedTrack,
+    decode_in_flight: &mut bool,
+    next_retry_at: Instant,
+) {
+    if !*decode_in_flight && Instant::now() >= next_retry_at {
+        let mut active_keys = HashSet::with_capacity(2);
+        active_keys.insert(track_a.meta.candidate.track_key.clone());
+        let _ = cmd_tx.try_send(PrefetchCommand::RequestDecoded {
+            active_keys,
+            last_analyzed: Some(analyzed_from_loaded(track_a)),
+            last_seed: Some((
+                track_a.meta.candidate.artist.clone(),
+                track_a.meta.candidate.title.clone(),
+            )),
+        });
+        *decode_in_flight = true;
+    }
+}
+
+fn send_prepare_slot(
+    cmd_tx: &mpsc::Sender<PrefetchCommand>,
+    track_a: &LoadedTrack,
+    track_b: &LoadedTrack,
+) {
+    let mut active_keys = HashSet::with_capacity(2);
+    active_keys.insert(track_a.meta.candidate.track_key.clone());
+    active_keys.insert(track_b.meta.candidate.track_key.clone());
+    let _ = cmd_tx.try_send(PrefetchCommand::PrepareSlot {
+        active_keys,
+        last_analyzed: Some(analyzed_from_loaded(track_b)),
+        last_seed: Some((
+            track_b.meta.candidate.artist.clone(),
+            track_b.meta.candidate.title.clone(),
+        )),
+    });
+}
+
+struct SelectionContext<'a> {
+    pool: &'a SqlitePool,
+    config: &'a Config,
+    sources: &'a [Arc<dyn AudioSource>],
+    options: &'a BroadcasterOptions,
+    http_client: &'a Client,
+}
+
+async fn run_lookahead_worker(
+    pool: SqlitePool,
+    config: Config,
+    sources: Vec<Arc<dyn AudioSource>>,
+    options: BroadcasterOptions,
+    mut cmd_rx: mpsc::Receiver<PrefetchCommand>,
+    reply_tx: mpsc::Sender<PrefetchReply>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
     let http_client = Client::builder()
         .timeout(Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .build()
@@ -502,17 +1006,9 @@ async fn run_broadcaster_loop(
         .unwrap_or(0);
     let mut selection_seq = base_history_count.max(0) as u64;
     let mut failed_keys = FailedKeyCache::new(FAILED_KEY_TTL, MAX_FAILED_KEYS);
-
-    // Strictly cap in-memory decoded PCM buffers to at most 2 (`current` and `next`),
-    // while `queued` holds metadata + disk path for the 3rd lookahead slot.
-    let mut current: Option<LoadedTrack> = None;
-    let mut next: Option<LoadedTrack> = None;
     let mut queued: VecDeque<PreparedTrack> = VecDeque::new();
-    let mut current_start_frame: usize = 0;
-    let mut current_announced = false;
-    let mut ffmpeg: Option<FfmpegSession> = None;
 
-    let mut ctx = SelectionContext {
+    let ctx = SelectionContext {
         pool: &pool,
         config: &config,
         sources: &sources,
@@ -520,274 +1016,108 @@ async fn run_broadcaster_loop(
         http_client: &http_client,
     };
 
-    while !current_tx.is_closed() {
-        fill_lookahead(
-            &mut ctx,
-            &mut current,
-            &mut next,
-            &mut queued,
-            &mut failed_keys,
-            &mut selection_seq,
-        )
-        .await;
+    loop {
+        let cmd = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => break,
+            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
 
-        if current.is_none() {
-            debug!(
-                backoff_ms = options.retry_backoff.as_millis() as u64,
-                "no playable track available; backing off before retry"
-            );
-            tokio::select! {
-                _ = tokio::time::sleep(options.retry_backoff) => {}
-                _ = current_tx.closed() => break,
-            }
-            continue;
+        // Drain any pending failure notifications before selecting the next track.
+        while let Ok(PrefetchCommand::MarkFailed(key)) = cmd_rx.try_recv() {
+            failed_keys.insert(key);
         }
 
-        if ffmpeg.is_none() {
-            match FfmpegSession::spawn(&options.ffmpeg_bin, &hls_dir) {
-                Ok(session) => {
-                    info!(hls_dir = %hls_dir.display(), "spawned ffmpeg HLS encoder");
-                    ffmpeg = Some(session);
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to spawn ffmpeg HLS encoder; retrying after backoff");
-                    tokio::select! {
-                        _ = tokio::time::sleep(options.retry_backoff) => {}
-                        _ = current_tx.closed() => break,
+        match cmd {
+            PrefetchCommand::MarkFailed(key) => {
+                failed_keys.insert(key);
+            }
+            PrefetchCommand::RequestDecoded {
+                active_keys,
+                last_analyzed,
+                last_seed,
+            } => {
+                let maybe_loaded = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => break,
+                    loaded = worker_load_next_decoded(
+                        &ctx,
+                        &mut queued,
+                        &active_keys,
+                        last_analyzed.as_ref(),
+                        last_seed.as_ref().map(|(a, t)| (a.as_str(), t.as_str())),
+                        &mut failed_keys,
+                        &mut selection_seq,
+                    ) => loaded,
+                };
+                let reply = maybe_loaded
+                    .map_or(PrefetchReply::Unavailable, |loaded| {
+                        PrefetchReply::Decoded(Box::new(loaded))
+                    });
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => break,
+                    res = reply_tx.send(reply) => {
+                        if res.is_err() {
+                            break;
+                        }
                     }
+                }
+            }
+            PrefetchCommand::PrepareSlot {
+                active_keys,
+                last_analyzed,
+                last_seed,
+            } => {
+                queued.retain(|p| {
+                    !active_keys.contains(&p.candidate.track_key)
+                        && !failed_keys.contains(&p.candidate.track_key)
+                });
+                if queued.len() >= QUEUED_METADATA_SLOTS {
                     continue;
                 }
-            }
-        }
-
-        let track_a = current.take().expect("checked current.is_some()");
-        let a_total_frames = track_a.buffer.samples.len() / track_a.buffer.channels.max(1);
-        let a_start = current_start_frame.min(a_total_frames);
-
-        if !current_announced {
-            announce_track(&pool, &track_a, &events_tx, &current_tx).await;
-        }
-
-        // If we have a decoded `next` track, render its DJ transition and play A's body + transition.
-        if let Some(track_b) = next.take() {
-            let a_meta = track_a.meta;
-            let b_meta = track_b.meta;
-            let a_buf = track_a.buffer;
-            let b_buf = track_b.buffer;
-            let render_res = tokio::task::spawn_blocking(move || {
-                let res = transition::render_transition(&a_buf, &b_buf, None);
-                (a_buf, b_buf, res)
-            })
-            .await;
-
-            match render_res {
-                Ok((a_buf, b_buf, Ok(plan))) => {
-                    let a_end = plan.a_body_end_frame.clamp(a_start, a_total_frames);
-                    let body_slice = slice_stereo(&a_buf, a_start, a_end);
-                    if !write_or_restart_ffmpeg(
-                        &mut ffmpeg,
-                        body_slice,
-                        &options,
-                        &hls_dir,
-                        &current_tx,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-
-                    let track_b = LoadedTrack {
-                        meta: b_meta,
-                        buffer: b_buf,
-                    };
-                    // Announce Track B as its transition enters on-air.
-                    announce_track(&pool, &track_b, &events_tx, &current_tx).await;
-                    current_announced = true;
-
-                    if !write_or_restart_ffmpeg(
-                        &mut ffmpeg,
-                        &plan.transition_pcm,
-                        &options,
-                        &hls_dir,
-                        &current_tx,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-
-                    let b_total_frames =
-                        track_b.buffer.samples.len() / track_b.buffer.channels.max(1);
-                    current = Some(track_b);
-                    current_start_frame = plan.b_body_start_frame.min(b_total_frames);
+                let mut excluded = active_keys;
+                for item in &queued {
+                    excluded.insert(item.candidate.track_key.clone());
                 }
-                Ok((a_buf, _b_buf, Err(err))) => {
-                    warn!(
-                        track_a = %a_meta.candidate.track_key,
-                        track_b = %b_meta.candidate.track_key,
-                        error = %err,
-                        "transition render failed; skipping candidate B"
-                    );
-                    failed_keys.insert(b_meta.candidate.track_key);
-                    let body_slice = slice_stereo(&a_buf, a_start, a_total_frames);
-                    if !write_or_restart_ffmpeg(
-                        &mut ffmpeg,
-                        body_slice,
-                        &options,
-                        &hls_dir,
-                        &current_tx,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                    current = None;
-                    current_start_frame = 0;
-                    current_announced = false;
-                }
-                Err(err) => {
-                    warn!(
-                        track_a = %a_meta.candidate.track_key,
-                        track_b = %b_meta.candidate.track_key,
-                        error = %err,
-                        "transition worker task panicked; skipping candidate B"
-                    );
-                    failed_keys.insert(b_meta.candidate.track_key);
-                    current = None;
-                    current_start_frame = 0;
-                    current_announced = false;
+                let maybe_prepared = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => break,
+                    prepared = fetch_and_prepare_next(
+                        &ctx,
+                        last_analyzed.as_ref(),
+                        last_seed.as_ref().map(|(a, t)| (a.as_str(), t.as_str())),
+                        &excluded,
+                        &mut failed_keys,
+                        &mut selection_seq,
+                    ) => prepared,
+                };
+                if let Some(prepared) = maybe_prepared {
+                    queued.push_back(prepared);
                 }
             }
-        } else {
-            // Single-track or exhausted-lookahead fallback: play the rest of A cleanly.
-            let body_slice = slice_stereo(&track_a.buffer, a_start, a_total_frames);
-            if !write_or_restart_ffmpeg(&mut ffmpeg, body_slice, &options, &hls_dir, &current_tx)
-                .await
-            {
-                break;
-            }
-            current = None;
-            current_start_frame = 0;
-            current_announced = false;
         }
     }
-
-    if let Some(session) = ffmpeg.take() {
-        let _ = session.abort().await;
-    }
-    prune_segments_async(&hls_dir, options.max_segments).await;
 }
 
-struct SelectionContext<'a> {
-    pool: &'a SqlitePool,
-    config: &'a Config,
-    sources: &'a [Arc<dyn AudioSource>],
-    options: &'a BroadcasterOptions,
-    http_client: &'a Client,
-}
-
-async fn fill_lookahead(
-    ctx: &mut SelectionContext<'_>,
-    current: &mut Option<LoadedTrack>,
-    next: &mut Option<LoadedTrack>,
+async fn worker_load_next_decoded(
+    ctx: &SelectionContext<'_>,
     queued: &mut VecDeque<PreparedTrack>,
+    active_keys: &HashSet<String>,
+    last_analyzed: Option<&AnalyzedTrack>,
+    seed_override: Option<(&str, &str)>,
     failed_keys: &mut FailedKeyCache,
     selection_seq: &mut u64,
-) {
-    // 1. Ensure `current` is populated (decoded).
-    if current.is_none() {
-        *current = promote_next_decoded(ctx, next, queued, failed_keys).await;
-        if current.is_none() {
-            let excluded = collect_active_keys(current, next, queued);
-            *current = fetch_and_decode_next(
-                ctx,
-                None,
-                &excluded,
-                failed_keys,
-                selection_seq,
-            )
-            .await;
-        }
-    }
-
-    if current.is_none() {
-        return;
-    }
-
-    // 2. Ensure `next` is populated (decoded; strictly <= 2 decoded buffers in RAM).
-    if next.is_none() {
-        while let Some(prepared) = queued.pop_front() {
-            match decode_and_cache(ctx.pool, prepared).await {
-                Ok(loaded) => {
-                    *next = Some(loaded);
-                    break;
-                }
-                Err((failed_key, err)) => {
-                    warn!(track_key = %failed_key, error = %err, "failed decoding queued track; skipping");
-                    failed_keys.insert(failed_key);
-                }
-            }
-        }
-        if next.is_none() {
-            let last_analyzed = current.as_ref().map(analyzed_from_loaded);
-            let excluded = collect_active_keys(current, next, queued);
-            *next = fetch_and_decode_next(
-                ctx,
-                last_analyzed.as_ref(),
-                &excluded,
-                failed_keys,
-                selection_seq,
-            )
-            .await;
-        }
-    }
-
-    // 3. Fill the remaining lookahead slot(s) up to LOOKAHEAD_TARGET with metadata + path only.
-    while active_pipeline_len(current, next, queued) < LOOKAHEAD_TARGET {
-        let last_analyzed = queued
-            .back()
-            .and_then(|p| p.cached_analysis.clone())
-            .or_else(|| next.as_ref().map(analyzed_from_loaded))
-            .or_else(|| current.as_ref().map(analyzed_from_loaded));
-        let seed_meta = queued
-            .back()
-            .map(|p| (p.candidate.artist.clone(), p.candidate.title.clone()))
-            .or_else(|| {
-                next.as_ref()
-                    .map(|l| (l.meta.candidate.artist.clone(), l.meta.candidate.title.clone()))
-            })
-            .or_else(|| {
-                current
-                    .as_ref()
-                    .map(|l| (l.meta.candidate.artist.clone(), l.meta.candidate.title.clone()))
-            });
-        let excluded = collect_active_keys(current, next, queued);
-        match fetch_and_prepare_next(
-            ctx,
-            last_analyzed.as_ref(),
-            seed_meta.as_ref().map(|(a, t)| (a.as_str(), t.as_str())),
-            &excluded,
-            failed_keys,
-            selection_seq,
-        )
-        .await
-        {
-            Some(prepared) => queued.push_back(prepared),
-            None => break,
-        }
-    }
-}
-
-async fn promote_next_decoded(
-    ctx: &SelectionContext<'_>,
-    next: &mut Option<LoadedTrack>,
-    queued: &mut VecDeque<PreparedTrack>,
-    failed_keys: &mut FailedKeyCache,
 ) -> Option<LoadedTrack> {
-    if let Some(loaded) = next.take() {
-        return Some(loaded);
-    }
     while let Some(prepared) = queued.pop_front() {
+        if active_keys.contains(&prepared.candidate.track_key)
+            || failed_keys.contains(&prepared.candidate.track_key)
+        {
+            continue;
+        }
         match decode_and_cache(ctx.pool, prepared).await {
             Ok(loaded) => return Some(loaded),
             Err((failed_key, err)) => {
@@ -796,12 +1126,22 @@ async fn promote_next_decoded(
             }
         }
     }
-    None
+
+    fetch_and_decode_next(
+        ctx,
+        last_analyzed,
+        seed_override,
+        active_keys,
+        failed_keys,
+        selection_seq,
+    )
+    .await
 }
 
 async fn fetch_and_decode_next(
     ctx: &SelectionContext<'_>,
     last_track: Option<&AnalyzedTrack>,
+    seed_override: Option<(&str, &str)>,
     excluded_active: &HashSet<String>,
     failed_keys: &mut FailedKeyCache,
     selection_seq: &mut u64,
@@ -810,7 +1150,7 @@ async fn fetch_and_decode_next(
         let prepared = fetch_and_prepare_next(
             ctx,
             last_track,
-            None,
+            seed_override,
             excluded_active,
             failed_keys,
             selection_seq,
@@ -839,12 +1179,13 @@ async fn fetch_and_prepare_next(
         return None;
     }
 
+    // Hold the same roll across retries for this slot so a dead discovery #1 tries
+    // discovery #2 (and remaining discovery candidates) before falling back to favorites.
+    let roll = (*selection_seq % 10) as f64 / 10.0;
+    *selection_seq = selection_seq.wrapping_add(1);
     let mut cached_discovery: Option<Vec<crate::radio_brain::DiscoveryCandidate>> = None;
 
     for _ in 0..MAX_CONSECUTIVE_MISSES {
-        let roll = (*selection_seq % 10) as f64 / 10.0;
-        *selection_seq = selection_seq.wrapping_add(1);
-
         let hour = Utc::now().hour() as u8;
         let discovery_candidates = if roll >= DISCOVERY_ROLL_THRESHOLD {
             if cached_discovery.is_none() {
@@ -864,30 +1205,25 @@ async fn fetch_and_prepare_next(
             &[]
         };
 
-        let mut candidate = match selector::select_next_track_with_discovery(
+        let mut excluded_keys = excluded_active.clone();
+        excluded_keys.extend(failed_keys.active_keys());
+
+        let candidate = match selector::select_next_track_with_exclusions(
             ctx.pool,
             hour,
             last_track,
             discovery_candidates,
             roll,
+            &excluded_keys,
         )
         .await
         {
             Ok(cand) => cand,
             Err(err) => {
-                debug!(error = %err, "selector returned no candidate");
+                debug!(error = %err, "selector returned no eligible candidate");
                 return None;
             }
         };
-
-        if excluded_active.contains(&candidate.track_key)
-            || failed_keys.contains(&candidate.track_key)
-        {
-            let failed_snapshot = failed_keys.active_keys();
-            let fallback =
-                pick_fallback_candidate(ctx.pool, hour, excluded_active, &failed_snapshot).await?;
-            candidate = fallback;
-        }
 
         let resolved = match resolve_from_sources(ctx.sources, &candidate).await {
             Some(resolved) => resolved,
@@ -921,12 +1257,10 @@ async fn fetch_and_prepare_next(
             }
         };
 
-        let cached_analysis = load_cached_analysis(ctx.pool, &candidate.track_key).await;
         return Some(PreparedTrack {
             candidate,
             resolved,
             spotify_url,
-            cached_analysis,
         });
     }
 
@@ -997,47 +1331,6 @@ async fn load_discovery_seed(
     .map(|row| (row.artist, row.title))
 }
 
-async fn pick_fallback_candidate(
-    pool: &SqlitePool,
-    hour: u8,
-    excluded_active: &HashSet<String>,
-    failed_keys: &HashSet<String>,
-) -> Option<CandidateTrack> {
-    let mood_label = mood::build_hourly_profile(pool, hour)
-        .await
-        .map(|p| p.label)
-        .unwrap_or_else(|_| "neutral".to_owned());
-
-    let rows: Vec<FallbackTrackRow> = sqlx::query_as(
-        "SELECT t.track_key, t.title, t.artist, t.spotify_url, t.cover_url, t.isrc \
-         FROM tracks t \
-         LEFT JOIN ( \
-             SELECT track_key, MAX(played_at) AS last_played \
-             FROM play_history \
-             GROUP BY track_key \
-         ) ph ON ph.track_key = t.track_key \
-         ORDER BY ph.last_played IS NOT NULL ASC, ph.last_played ASC, t.track_key ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .ok()?;
-
-    rows.into_iter()
-        .find(|row| {
-            !excluded_active.contains(&row.track_key) && !failed_keys.contains(&row.track_key)
-        })
-        .map(|row| CandidateTrack {
-            track_key: row.track_key,
-            title: row.title,
-            artist: row.artist,
-            spotify_url: row.spotify_url,
-            cover_url: row.cover_url,
-            isrc: row.isrc,
-            mood_label,
-            is_discovery: false,
-        })
-}
-
 async fn resolve_from_sources(
     sources: &[Arc<dyn AudioSource>],
     candidate: &CandidateTrack,
@@ -1085,21 +1378,6 @@ async fn decode_and_cache(
     Ok(LoadedTrack {
         meta: prepared,
         buffer,
-    })
-}
-
-async fn load_cached_analysis(pool: &SqlitePool, track_key: &str) -> Option<AnalyzedTrack> {
-    let row = sqlx::query_as::<_, CachedAnalysisRow>(
-        "SELECT track_key, bpm, key_camelot FROM audio_analysis WHERE track_key = ?",
-    )
-    .bind(track_key)
-    .fetch_optional(pool)
-    .await
-    .ok()??;
-    Some(AnalyzedTrack {
-        track_key: row.track_key,
-        bpm: row.bpm,
-        key_camelot: row.key_camelot,
     })
 }
 
@@ -1281,32 +1559,6 @@ fn analyzed_from_loaded(loaded: &LoadedTrack) -> AnalyzedTrack {
         bpm: loaded.buffer.analysis.bpm,
         key_camelot: loaded.buffer.analysis.key_camelot.clone(),
     }
-}
-
-fn active_pipeline_len(
-    current: &Option<LoadedTrack>,
-    next: &Option<LoadedTrack>,
-    queued: &VecDeque<PreparedTrack>,
-) -> usize {
-    usize::from(current.is_some()) + usize::from(next.is_some()) + queued.len()
-}
-
-fn collect_active_keys(
-    current: &Option<LoadedTrack>,
-    next: &Option<LoadedTrack>,
-    queued: &VecDeque<PreparedTrack>,
-) -> HashSet<String> {
-    let mut keys = HashSet::with_capacity(LOOKAHEAD_TARGET);
-    if let Some(c) = current {
-        keys.insert(c.meta.candidate.track_key.clone());
-    }
-    if let Some(n) = next {
-        keys.insert(n.meta.candidate.track_key.clone());
-    }
-    for item in queued {
-        keys.insert(item.candidate.track_key.clone());
-    }
-    keys
 }
 
 fn is_hls_segment_file(path: &Path) -> bool {

@@ -50,9 +50,24 @@ pub async fn select_next_track_with_discovery(
     discovery: &[DiscoveryCandidate],
     roll: f64,
 ) -> Result<CandidateTrack, BrainError> {
+    select_next_track_with_exclusions(pool, hour, last_track, discovery, roll, &HashSet::new())
+        .await
+}
+
+/// Selects the next track like [`select_next_track_with_discovery`] while excluding any track key
+/// in `excluded_keys` (such as active lookahead slots or recently failed candidates) from both
+/// discovery and mood/Camelot-scored favorite selection.
+pub async fn select_next_track_with_exclusions(
+    pool: &SqlitePool,
+    hour: u8,
+    last_track: Option<&AnalyzedTrack>,
+    discovery: &[DiscoveryCandidate],
+    roll: f64,
+    excluded_keys: &HashSet<String>,
+) -> Result<CandidateTrack, BrainError> {
     let profile = build_hourly_profile(pool, hour).await?;
 
-    let tracks: Vec<TrackRow> = sqlx::query_as(
+    let all_tracks: Vec<TrackRow> = sqlx::query_as(
         "SELECT t.track_key, t.title, t.artist, t.spotify_url, t.cover_url, t.isrc, a.key_camelot \
          FROM tracks t \
          LEFT JOIN audio_analysis a ON a.track_key = t.track_key",
@@ -61,22 +76,40 @@ pub async fn select_next_track_with_discovery(
     .await?;
 
     let recent_keys = load_recent_history(pool).await?;
-    let recent_set: HashSet<&str> = recent_keys.iter().map(String::as_str).collect();
+    let mut blocked_set: HashSet<&str> = recent_keys.iter().map(String::as_str).collect();
+    for key in excluded_keys {
+        blocked_set.insert(key.as_str());
+    }
     let last_key_id = last_track.map(|t| t.track_key.as_str());
 
     if roll >= FAVORITES_THRESHOLD && !discovery.is_empty() {
-        if let Some(candidate) =
-            pick_discovery_candidate(discovery, &tracks, &recent_set, last_key_id, &profile.label)
-        {
+        if let Some(candidate) = pick_discovery_candidate(
+            discovery,
+            &all_tracks,
+            &blocked_set,
+            last_key_id,
+            &profile.label,
+        ) {
             return Ok(candidate);
         }
     }
 
-    if tracks.is_empty() {
+    let candidate_tracks: Vec<TrackRow> = all_tracks
+        .into_iter()
+        .filter(|t| !excluded_keys.contains(&t.track_key))
+        .collect();
+
+    if candidate_tracks.is_empty() {
         return Err(BrainError::NoTracksAvailable);
     }
 
-    let picked = pick_favorite_track(&tracks, &profile, last_track, &recent_set, &recent_keys);
+    let picked = pick_favorite_track(
+        &candidate_tracks,
+        &profile,
+        last_track,
+        &blocked_set,
+        &recent_keys,
+    );
     Ok(CandidateTrack {
         track_key: picked.track_key.clone(),
         title: picked.title.clone(),

@@ -19,6 +19,7 @@ use spotify_radio::radio_brain::CandidateTrack;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -666,6 +667,472 @@ async fn broadcaster_handles_empty_catalog_without_panicking_or_spinning() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(handle.current().is_none());
 
+    drop(handle);
+    pool.close().await;
+}
+
+struct GatedAudioSource {
+    fast_entries: HashMap<String, ResolvedAudio>,
+    gated_key: String,
+    gated_resolved: ResolvedAudio,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl AudioSource for GatedAudioSource {
+    async fn find(&self, candidate: &CandidateTrack) -> Result<Option<ResolvedAudio>, SourceError> {
+        if candidate.track_key == self.gated_key {
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Ok(Some(self.gated_resolved.clone()));
+        }
+        Ok(self.fast_entries.get(&candidate.track_key).cloned())
+    }
+}
+
+#[tokio::test]
+async fn broadcaster_slow_source_does_not_stall_current_playback() {
+    let dir = TempDirGuard::new("slow_source");
+    let hls_dir = dir.path().join("hls");
+    let music_dir = dir.path().join("music");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+
+    // 3.5s Track A generates index.m3u8 + seg_000000.ts all by itself at -hls_time 3.
+    let wav_a = music_dir.join("fast_a.wav");
+    let wav_b = music_dir.join("slow_b.wav");
+    write_pcm16_wav(&wav_a, &synth_sine_stereo(220.0, 3.5, 0.2), SAMPLE_RATE, 2);
+    write_pcm16_wav(&wav_b, &synth_sine_stereo(330.0, 0.5, 0.2), SAMPLE_RATE, 2);
+
+    let pool = db::init_pool("sqlite::memory:").await.expect("init db");
+    let now = Utc::now();
+    let hour_ts = format!(
+        "{}-{:02}-{:02}T{:02}:10:00Z",
+        chrono::Datelike::year(&now),
+        chrono::Datelike::month(&now),
+        chrono::Datelike::day(&now),
+        now.hour()
+    );
+    seed_track(
+        &pool,
+        "trk_fast_a",
+        "Fast Track A",
+        "Artist A",
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        &hour_ts,
+    )
+    .await;
+    seed_track(
+        &pool,
+        "trk_slow_b",
+        "Slow Track B",
+        "Artist B",
+        "https://open.spotify.com/track/2takcwOaAZWiXQijPHIx7B",
+        &hour_ts,
+    )
+    .await;
+    // Boost trk_fast_a so it is always selected before trk_slow_b.
+    sqlx::query(
+        "INSERT INTO listens (played_at, track_key, ms_played, skipped) VALUES (?, 'trk_fast_a', 180000, 0)",
+    )
+    .bind(format!(
+        "{}-{:02}-{:02}T{:02}:11:00Z",
+        chrono::Datelike::year(&now),
+        chrono::Datelike::month(&now),
+        chrono::Datelike::day(&now),
+        now.hour()
+    ))
+    .execute(&pool)
+    .await
+    .expect("boost fast track");
+
+    let mut fast_entries = HashMap::new();
+    fast_entries.insert(
+        "trk_fast_a".to_owned(),
+        ResolvedAudio {
+            path: wav_a,
+            title: "Fast Track A".to_owned(),
+            artist: "Artist A".to_owned(),
+            source_kind: "local".to_owned(),
+            source_ref: "local:fast_a".to_owned(),
+            isrc: None,
+            spotify_url: Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC".to_owned()),
+            cover_url: None,
+            external_url: None,
+        },
+    );
+
+    let entered_b = Arc::new(Notify::new());
+    let release_b = Arc::new(Notify::new());
+    let source = Arc::new(GatedAudioSource {
+        fast_entries,
+        gated_key: "trk_slow_b".to_owned(),
+        gated_resolved: ResolvedAudio {
+            path: wav_b,
+            title: "Slow Track B".to_owned(),
+            artist: "Artist B".to_owned(),
+            source_kind: "local".to_owned(),
+            source_ref: "local:slow_b".to_owned(),
+            isrc: None,
+            spotify_url: Some("https://open.spotify.com/track/2takcwOaAZWiXQijPHIx7B".to_owned()),
+            cover_url: None,
+            external_url: None,
+        },
+        entered: Arc::clone(&entered_b),
+        release: Arc::clone(&release_b),
+    });
+
+    let handle = spawn_broadcaster_with_options(
+        pool.clone(),
+        test_config(&hls_dir, &music_dir, &cache_dir),
+        vec![source],
+        fast_test_options(),
+    );
+    let mut rx = handle.subscribe();
+
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("Track A must announce while Track B is blocked")
+        .expect("broadcast recv");
+    assert_eq!(first.track_key, "trk_fast_a");
+
+    // Confirm background worker actually entered Track B's blocked source fetch.
+    tokio::time::timeout(Duration::from_secs(5), entered_b.notified())
+        .await
+        .expect("worker must prefetch Track B concurrently");
+
+    // Track A's PCM must flow into ffmpeg and produce HLS output while Track B is STILL blocked.
+    let playlist_path = hls_dir.join("index.m3u8");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut segment_ready = false;
+    while tokio::time::Instant::now() < deadline {
+        if playlist_path.exists() {
+            let has_non_empty_ts = std::fs::read_dir(&hls_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
+                .any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
+            if has_non_empty_ts {
+                segment_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        segment_ready,
+        "Track A must emit HLS index.m3u8 + non-empty .ts while Track B fetch is still blocked"
+    );
+
+    // Unblock Track B and confirm smooth progression.
+    release_b.notify_one();
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("Track B should announce after unblocking")
+        .expect("broadcast recv");
+    assert_eq!(second.track_key, "trk_slow_b");
+
+    drop(rx);
+    drop(handle);
+    pool.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broadcaster_mid_track_ffmpeg_crash_respawns_without_double_backoff_or_phantom_announce() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDirGuard::new("ffmpeg_restart");
+    let hls_dir = dir.path().join("hls");
+    let music_dir = dir.path().join("music");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+
+    // 4.0s WAVs guarantee BrokenPipe on invocation #1 (> 64 KiB pipe) and full HLS output on #2.
+    let wav_a = music_dir.join("crash_a.wav");
+    let wav_b = music_dir.join("crash_b.wav");
+    write_pcm16_wav(&wav_a, &synth_sine_stereo(261.63, 4.0, 0.2), SAMPLE_RATE, 2);
+    write_pcm16_wav(&wav_b, &synth_sine_stereo(392.0, 4.0, 0.2), SAMPLE_RATE, 2);
+
+    let count_file = dir.path().join("ffmpeg_invocations.log");
+    let wrapper = dir.path().join("fake_ffmpeg.sh");
+    let script = format!(
+        "#!/bin/sh\necho x >> \"{}\"\nCOUNT=$(wc -l < \"{}\")\nif [ \"$COUNT\" -eq 1 ]; then\n  head -c 4096 >/dev/null\n  exit 1\nfi\nexec ffmpeg \"$@\"\n",
+        count_file.display(),
+        count_file.display()
+    );
+    std::fs::write(&wrapper, script).expect("write wrapper script");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod wrapper");
+
+    let pool = db::init_pool("sqlite::memory:").await.expect("init db");
+    let now = Utc::now();
+    let hour_ts = format!(
+        "{}-{:02}-{:02}T{:02}:10:00Z",
+        chrono::Datelike::year(&now),
+        chrono::Datelike::month(&now),
+        chrono::Datelike::day(&now),
+        now.hour()
+    );
+    seed_track(
+        &pool,
+        "trk_crash_a",
+        "Crash Track A",
+        "Artist A",
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        &hour_ts,
+    )
+    .await;
+    seed_track(
+        &pool,
+        "trk_crash_b",
+        "Recovery Track B",
+        "Artist B",
+        "https://open.spotify.com/track/2takcwOaAZWiXQijPHIx7B",
+        &hour_ts,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO listens (played_at, track_key, ms_played, skipped) VALUES (?, 'trk_crash_a', 180000, 0)",
+    )
+    .bind(format!(
+        "{}-{:02}-{:02}T{:02}:11:00Z",
+        chrono::Datelike::year(&now),
+        chrono::Datelike::month(&now),
+        chrono::Datelike::day(&now),
+        now.hour()
+    ))
+    .execute(&pool)
+    .await
+    .expect("boost track A");
+
+    let mut entries = HashMap::new();
+    entries.insert(
+        "trk_crash_a".to_owned(),
+        FakeEntry::Ok(ResolvedAudio {
+            path: wav_a,
+            title: "Crash Track A".to_owned(),
+            artist: "Artist A".to_owned(),
+            source_kind: "local".to_owned(),
+            source_ref: "local:crash_a".to_owned(),
+            isrc: None,
+            spotify_url: Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC".to_owned()),
+            cover_url: None,
+            external_url: None,
+        }),
+    );
+    entries.insert(
+        "trk_crash_b".to_owned(),
+        FakeEntry::Ok(ResolvedAudio {
+            path: wav_b,
+            title: "Recovery Track B".to_owned(),
+            artist: "Artist B".to_owned(),
+            source_kind: "local".to_owned(),
+            source_ref: "local:crash_b".to_owned(),
+            isrc: None,
+            spotify_url: Some("https://open.spotify.com/track/2takcwOaAZWiXQijPHIx7B".to_owned()),
+            cover_url: None,
+            external_url: None,
+        }),
+    );
+
+    let mut opts = fast_test_options();
+    opts.retry_backoff = Duration::from_millis(450);
+    opts.ffmpeg_bin = wrapper.to_string_lossy().into_owned();
+
+    let handle = spawn_broadcaster_with_options(
+        pool.clone(),
+        test_config(&hls_dir, &music_dir, &cache_dir),
+        vec![Arc::new(FakeAudioSource { entries })],
+        opts,
+    );
+    let mut rx = handle.subscribe();
+
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for Track A")
+        .expect("broadcast recv");
+    assert_eq!(first.track_key, "trk_crash_a");
+    let t_first = tokio::time::Instant::now();
+
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for Track B after respawn")
+        .expect("broadcast recv");
+    let elapsed_to_second = t_first.elapsed();
+    assert_eq!(second.track_key, "trk_crash_b");
+
+    // Single backoff is 450ms; double backoff would take >= 900ms.
+    assert!(
+        elapsed_to_second < Duration::from_millis(820),
+        "mid-track ffmpeg restart should not double-backoff (elapsed: {elapsed_to_second:?})"
+    );
+
+    let invocations = std::fs::read_to_string(&count_file)
+        .expect("invocation log must exist")
+        .lines()
+        .count();
+    assert!(invocations >= 2, "expected ffmpeg respawn (>= 2 invocations), got {invocations}");
+
+    // Track B's intro must not have been skipped: invocation #2 should emit index.m3u8 + .ts.
+    let playlist_path = hls_dir.join("index.m3u8");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut has_segment = false;
+    while tokio::time::Instant::now() < deadline {
+        if playlist_path.exists() {
+            has_segment = std::fs::read_dir(&hls_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
+                .any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
+            if has_segment {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(has_segment, "respawned ffmpeg should emit valid .ts segment from Track B");
+
+    let (b_plays,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM play_history WHERE track_key = 'trk_crash_b'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query track B history");
+    assert_eq!(b_plays, 1, "Track B must not be phantom/double announced on restart");
+
+    drop(rx);
+    drop(handle);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn broadcaster_tries_second_discovery_candidate_when_first_fails() {
+    let dir = TempDirGuard::new("discovery_second");
+    let hls_dir = dir.path().join("hls");
+    let music_dir = dir.path().join("music");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&music_dir).expect("create music dir");
+
+    let seed_wav = music_dir.join("seed.wav");
+    let disc2_wav = music_dir.join("disc2.wav");
+    write_pcm16_wav(&seed_wav, &synth_sine_stereo(220.0, 0.5, 0.2), SAMPLE_RATE, 2);
+    write_pcm16_wav(&disc2_wav, &synth_sine_stereo(440.0, 0.5, 0.2), SAMPLE_RATE, 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let body = r#"{"similartracks":{"track":[{"name":"Dead Discovery","artist":{"name":"Artist One"},"match":"0.99"},{"name":"Live Discovery","artist":{"name":"Artist Two"},"match":"0.90"}]}}"#;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let pool = db::init_pool("sqlite::memory:").await.expect("init db");
+    let now = Utc::now();
+    let hour_ts = format!(
+        "{}-{:02}-{:02}T{:02}:05:00Z",
+        chrono::Datelike::year(&now),
+        chrono::Datelike::month(&now),
+        chrono::Datelike::day(&now),
+        now.hour()
+    );
+    seed_track(
+        &pool,
+        "trk_seed",
+        "Seed Track",
+        "Seed Artist",
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        &hour_ts,
+    )
+    .await;
+
+    // 7 plays -> history_count % 10 == 7 -> discovery roll 0.70.
+    for idx in 0..7 {
+        sqlx::query("INSERT INTO play_history (track_key, played_at, mood, source_kind) VALUES ('trk_seed', ?, 'chill', 'local')")
+            .bind(format!("2026-12-30T00:0{idx}:00Z"))
+            .execute(&pool)
+            .await
+            .expect("seed history");
+    }
+
+    let mut entries = HashMap::new();
+    // Seed favorite IS playable, so falling back directly to favorites would pick trk_seed.
+    entries.insert(
+        "trk_seed".to_owned(),
+        FakeEntry::Ok(ResolvedAudio {
+            path: seed_wav,
+            title: "Seed Track".to_owned(),
+            artist: "Seed Artist".to_owned(),
+            source_kind: "local".to_owned(),
+            source_ref: "local:seed".to_owned(),
+            isrc: None,
+            spotify_url: Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC".to_owned()),
+            cover_url: None,
+            external_url: None,
+        }),
+    );
+    entries.insert(
+        "discovery:artist-one:dead-discovery".to_owned(),
+        FakeEntry::None,
+    );
+    entries.insert(
+        "discovery:artist-two:live-discovery".to_owned(),
+        FakeEntry::Ok(ResolvedAudio {
+            path: disc2_wav,
+            title: "Live Discovery".to_owned(),
+            artist: "Artist Two".to_owned(),
+            source_kind: "audius".to_owned(),
+            source_ref: "audius:disc2".to_owned(),
+            isrc: None,
+            spotify_url: Some("https://open.spotify.com/track/6666666666666666666666".to_owned()),
+            cover_url: None,
+            external_url: None,
+        }),
+    );
+
+    let mut config = test_config(&hls_dir, &music_dir, &cache_dir);
+    config.lastfm_api_key = Some("mock-lastfm-key".to_owned());
+
+    let mut opts = fast_test_options();
+    let base = format!("http://{addr}");
+    opts.lastfm_base_url = Some(base.clone());
+    opts.listenbrainz_base_url = Some(base);
+
+    let handle = spawn_broadcaster_with_options(
+        pool.clone(),
+        config,
+        vec![Arc::new(FakeAudioSource { entries })],
+        opts,
+    );
+    let mut rx = handle.subscribe();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for discovery #2")
+        .expect("broadcast recv");
+    assert_eq!(event.track_key, "discovery:artist-two:live-discovery");
+    assert_eq!(event.title, "Live Discovery");
+    assert_eq!(event.artist, "Artist Two");
+
+    server.abort();
+    drop(rx);
     drop(handle);
     pool.close().await;
 }
