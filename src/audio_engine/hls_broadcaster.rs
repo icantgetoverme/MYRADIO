@@ -539,14 +539,15 @@ async fn run_broadcaster_loop(
                 current_start_frame = 0;
                 current_announced = false;
             } else {
-                let now = Instant::now();
-                if !decode_in_flight && now >= next_retry_at {
-                    let _ = cmd_tx.try_send(PrefetchCommand::RequestDecoded {
-                        active_keys: HashSet::new(),
-                        last_analyzed: None,
-                        last_seed: None,
-                    });
-                    decode_in_flight = true;
+                if !try_request_decoded(
+                    &cmd_tx,
+                    HashSet::new(),
+                    None,
+                    None,
+                    &mut decode_in_flight,
+                    next_retry_at,
+                ) {
+                    break 'outer;
                 }
 
                 if decode_in_flight {
@@ -604,19 +605,21 @@ async fn run_broadcaster_loop(
             announce_track(&pool, &track_a, &events_tx, &current_tx).await;
         }
 
-        if next.is_none() {
-            request_decoded_if_ready(
-                &cmd_tx,
-                &track_a,
-                &mut decode_in_flight,
-                next_retry_at,
-            );
-        } else if let Some(track_b) = next.as_ref() {
-            send_prepare_slot(&cmd_tx, &track_a, track_b);
-        }
-
         let a_meta = track_a.meta;
         let mut a_buf = track_a.buffer;
+        if next.is_none() {
+            if !request_decoded_if_ready(
+                &cmd_tx,
+                &a_meta,
+                &a_buf,
+                &mut decode_in_flight,
+                next_retry_at,
+            ) {
+                break 'outer;
+            }
+        } else if let Some(track_b) = next.as_ref() {
+            send_prepare_slot(&cmd_tx, &a_meta, track_b);
+        }
         let a_total_frames = a_buf.samples.len() / a_buf.channels.max(1);
         let mut a_cursor = current_start_frame.min(a_total_frames);
         let mut target_a_end = a_total_frames;
@@ -680,36 +683,18 @@ async fn run_broadcaster_loop(
                             options.retry_backoff,
                         );
                     }
-                } else if Instant::now() >= next_retry_at {
-                    let mut active_keys = HashSet::with_capacity(2);
-                    active_keys.insert(a_meta.candidate.track_key.clone());
-                    let _ = cmd_tx.try_send(PrefetchCommand::RequestDecoded {
-                        active_keys,
-                        last_analyzed: Some(AnalyzedTrack {
-                            track_key: a_meta.candidate.track_key.clone(),
-                            bpm: a_buf.analysis.bpm,
-                            key_camelot: a_buf.analysis.key_camelot.clone(),
-                        }),
-                        last_seed: Some((
-                            a_meta.candidate.artist.clone(),
-                            a_meta.candidate.title.clone(),
-                        )),
-                    });
-                    decode_in_flight = true;
+                } else if !request_decoded_if_ready(
+                    &cmd_tx,
+                    &a_meta,
+                    &a_buf,
+                    &mut decode_in_flight,
+                    next_retry_at,
+                ) {
+                    break 'outer;
                 }
 
                 if let Some(track_b) = next.take() {
-                    let mut active_keys = HashSet::with_capacity(2);
-                    active_keys.insert(a_meta.candidate.track_key.clone());
-                    active_keys.insert(track_b.meta.candidate.track_key.clone());
-                    let _ = cmd_tx.try_send(PrefetchCommand::PrepareSlot {
-                        active_keys,
-                        last_analyzed: Some(analyzed_from_loaded(&track_b)),
-                        last_seed: Some((
-                            track_b.meta.candidate.artist.clone(),
-                            track_b.meta.candidate.title.clone(),
-                        )),
-                    });
+                    send_prepare_slot(&cmd_tx, &a_meta, &track_b);
 
                     match prepare_transition_for_cursor(
                         a_buf,
@@ -936,34 +921,67 @@ fn handle_prefetch_reply(
     }
 }
 
-fn request_decoded_if_ready(
+fn try_request_decoded(
     cmd_tx: &mpsc::Sender<PrefetchCommand>,
-    track_a: &LoadedTrack,
+    active_keys: HashSet<String>,
+    last_analyzed: Option<AnalyzedTrack>,
+    last_seed: Option<(String, String)>,
     decode_in_flight: &mut bool,
     next_retry_at: Instant,
-) {
-    if !*decode_in_flight && Instant::now() >= next_retry_at {
-        let mut active_keys = HashSet::with_capacity(2);
-        active_keys.insert(track_a.meta.candidate.track_key.clone());
-        let _ = cmd_tx.try_send(PrefetchCommand::RequestDecoded {
-            active_keys,
-            last_analyzed: Some(analyzed_from_loaded(track_a)),
-            last_seed: Some((
-                track_a.meta.candidate.artist.clone(),
-                track_a.meta.candidate.title.clone(),
-            )),
-        });
-        *decode_in_flight = true;
+) -> bool {
+    if *decode_in_flight || Instant::now() < next_retry_at {
+        return true;
     }
+    match cmd_tx.try_send(PrefetchCommand::RequestDecoded {
+        active_keys,
+        last_analyzed,
+        last_seed,
+    }) {
+        Ok(()) => {
+            *decode_in_flight = true;
+            true
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+fn request_decoded_if_ready(
+    cmd_tx: &mpsc::Sender<PrefetchCommand>,
+    a_meta: &PreparedTrack,
+    a_buf: &TrackBuffer,
+    decode_in_flight: &mut bool,
+    next_retry_at: Instant,
+) -> bool {
+    if *decode_in_flight || Instant::now() < next_retry_at {
+        return true;
+    }
+    let mut active_keys = HashSet::with_capacity(2);
+    active_keys.insert(a_meta.candidate.track_key.clone());
+    try_request_decoded(
+        cmd_tx,
+        active_keys,
+        Some(AnalyzedTrack {
+            track_key: a_meta.candidate.track_key.clone(),
+            bpm: a_buf.analysis.bpm,
+            key_camelot: a_buf.analysis.key_camelot.clone(),
+        }),
+        Some((
+            a_meta.candidate.artist.clone(),
+            a_meta.candidate.title.clone(),
+        )),
+        decode_in_flight,
+        next_retry_at,
+    )
 }
 
 fn send_prepare_slot(
     cmd_tx: &mpsc::Sender<PrefetchCommand>,
-    track_a: &LoadedTrack,
+    a_meta: &PreparedTrack,
     track_b: &LoadedTrack,
 ) {
     let mut active_keys = HashSet::with_capacity(2);
-    active_keys.insert(track_a.meta.candidate.track_key.clone());
+    active_keys.insert(a_meta.candidate.track_key.clone());
     active_keys.insert(track_b.meta.candidate.track_key.clone());
     let _ = cmd_tx.try_send(PrefetchCommand::PrepareSlot {
         active_keys,
@@ -1007,6 +1025,7 @@ async fn run_lookahead_worker(
     let mut selection_seq = base_history_count.max(0) as u64;
     let mut failed_keys = FailedKeyCache::new(FAILED_KEY_TTL, MAX_FAILED_KEYS);
     let mut queued: VecDeque<PreparedTrack> = VecDeque::new();
+    let mut pending_cmds: VecDeque<PrefetchCommand> = VecDeque::new();
 
     let ctx = SelectionContext {
         pool: &pool,
@@ -1017,18 +1036,28 @@ async fn run_lookahead_worker(
     };
 
     loop {
-        let cmd = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => break,
-            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                Some(cmd) => cmd,
-                None => break,
-            },
+        let cmd = if let Some(cmd) = pending_cmds.pop_front() {
+            cmd
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => break,
+                maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            }
         };
 
-        // Drain any pending failure notifications before selecting the next track.
-        while let Ok(PrefetchCommand::MarkFailed(key)) = cmd_rx.try_recv() {
-            failed_keys.insert(key);
+        // Drain any pending commands without discarding non-MarkFailed items: apply MarkFailed
+        // immediately and preserve RequestDecoded / PrepareSlot in FIFO order.
+        while let Ok(next_cmd) = cmd_rx.try_recv() {
+            match next_cmd {
+                PrefetchCommand::MarkFailed(key) => {
+                    failed_keys.insert(key);
+                }
+                other => pending_cmds.push_back(other),
+            }
         }
 
         match cmd {
@@ -1613,4 +1642,243 @@ async fn drain_async_stderr(mut stderr: ChildStderr) -> String {
         }
     }
     String::from_utf8_lossy(&captured).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::f64::consts::PI;
+
+    struct StaticSource(HashMap<String, ResolvedAudio>);
+
+    #[async_trait]
+    impl AudioSource for StaticSource {
+        async fn find(
+            &self,
+            candidate: &CandidateTrack,
+        ) -> Result<Option<ResolvedAudio>, crate::audio_sources::SourceError> {
+            Ok(self.0.get(&candidate.track_key).cloned())
+        }
+    }
+
+    fn write_test_wav(path: &Path) {
+        let frames = (SAMPLE_RATE as usize) / 4;
+        let data_bytes = (frames * CHANNELS * 2) as u32;
+        let byte_rate = SAMPLE_RATE * (CHANNELS as u32) * 2;
+        let block_align = (CHANNELS * 2) as u16;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
+        buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for frame in 0..frames {
+            let s = ((2.0 * PI * 440.0 * frame as f64) / f64::from(SAMPLE_RATE)).sin() * 0.2;
+            let q = (s.clamp(-1.0, 1.0) * i16::MAX as f64) as i16;
+            buf.extend_from_slice(&q.to_le_bytes());
+            buf.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(path, buf).expect("write test wav");
+    }
+
+    fn test_resolved(path: PathBuf, key: &str, url: &str) -> ResolvedAudio {
+        ResolvedAudio {
+            path,
+            title: key.to_owned(),
+            artist: "Test Artist".to_owned(),
+            source_kind: "local".to_owned(),
+            source_ref: format!("local:{key}"),
+            isrc: None,
+            spotify_url: Some(url.to_owned()),
+            cover_url: None,
+            external_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_preserves_request_decoded_behind_prepare_slot_and_mark_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotify_radio_worker_drain_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let wav_path = dir.join("ok.wav");
+        write_test_wav(&wav_path);
+
+        let pool = crate::db::init_pool("sqlite::memory:")
+            .await
+            .expect("init db");
+        let now = Utc::now();
+        for (key, listens, url) in [
+            ("trk_bad", 3, "https://open.spotify.com/track/1111111111111111111111"),
+            ("trk_good", 1, "https://open.spotify.com/track/2222222222222222222222"),
+        ] {
+            sqlx::query("INSERT INTO tracks (track_key, title, artist, spotify_url) VALUES (?, ?, 'Artist', ?)")
+                .bind(key)
+                .bind(key)
+                .bind(url)
+                .execute(&pool)
+                .await
+                .expect("insert track");
+            for idx in 0..listens {
+                let ts = format!(
+                    "{}-{:02}-{:02}T{:02}:1{idx}:00Z",
+                    chrono::Datelike::year(&now),
+                    chrono::Datelike::month(&now),
+                    chrono::Datelike::day(&now),
+                    now.hour()
+                );
+                sqlx::query("INSERT INTO listens (played_at, track_key, ms_played, skipped) VALUES (?, ?, 180000, 0)")
+                    .bind(&ts)
+                    .bind(key)
+                    .execute(&pool)
+                    .await
+                    .expect("insert listen");
+            }
+        }
+
+        let mut map = HashMap::new();
+        map.insert(
+            "trk_bad".to_owned(),
+            test_resolved(
+                wav_path.clone(),
+                "trk_bad",
+                "https://open.spotify.com/track/1111111111111111111111",
+            ),
+        );
+        map.insert(
+            "trk_good".to_owned(),
+            test_resolved(
+                wav_path,
+                "trk_good",
+                "https://open.spotify.com/track/2222222222222222222222",
+            ),
+        );
+
+        let config = Config {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            database_url: "sqlite::memory:".to_owned(),
+            admin_token: "test".to_owned(),
+            local_music_dir: dir.to_string_lossy().into_owned(),
+            hls_dir: dir.join("hls").to_string_lossy().into_owned(),
+            cache_dir: dir.join("cache").to_string_lossy().into_owned(),
+            cache_max_mb: 16,
+            spotify_client_id: None,
+            spotify_client_secret: None,
+            spotify_redirect_uri: None,
+            lastfm_api_key: None,
+            acoustid_api_key: None,
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(PREFETCH_CMD_CAPACITY);
+        let (reply_tx, mut reply_rx) = mpsc::channel(PREFETCH_REPLY_CAPACITY);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        // Queue PrepareSlot -> MarkFailed -> RequestDecoded BEFORE spawning the worker so all 3
+        // sit in cmd_rx together; the old try_recv loop silently dropped RequestDecoded.
+        cmd_tx
+            .try_send(PrefetchCommand::PrepareSlot {
+                active_keys: HashSet::new(),
+                last_analyzed: None,
+                last_seed: None,
+            })
+            .expect("send PrepareSlot");
+        cmd_tx
+            .try_send(PrefetchCommand::MarkFailed("trk_bad".to_owned()))
+            .expect("send MarkFailed");
+        cmd_tx
+            .try_send(PrefetchCommand::RequestDecoded {
+                active_keys: HashSet::new(),
+                last_analyzed: None,
+                last_seed: None,
+            })
+            .expect("send RequestDecoded");
+
+        let worker = tokio::spawn(run_lookahead_worker(
+            pool.clone(),
+            config,
+            vec![Arc::new(StaticSource(map))],
+            BroadcasterOptions::default(),
+            cmd_rx,
+            reply_tx,
+            cancel_rx,
+        ));
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), reply_rx.recv())
+            .await
+            .expect("RequestDecoded must not be dropped or deadlock")
+            .expect("worker must send reply");
+        match reply {
+            PrefetchReply::Decoded(loaded) => {
+                assert_eq!(
+                    loaded.meta.candidate.track_key, "trk_good",
+                    "MarkFailed(trk_bad) must be applied before selecting trk_good"
+                );
+            }
+            PrefetchReply::Unavailable => panic!("expected trk_good to decode"),
+        }
+
+        let _ = cancel_tx.send(true);
+        drop(cmd_tx);
+        worker.abort();
+        let _ = worker.await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_request_decoded_only_sets_in_flight_on_ok_and_detects_closed() {
+        let now = Instant::now();
+
+        let (full_tx, _full_rx) = mpsc::channel(1);
+        full_tx
+            .try_send(PrefetchCommand::MarkFailed("occupy".to_owned()))
+            .expect("fill channel");
+        let mut in_flight = false;
+        assert!(try_request_decoded(
+            &full_tx,
+            HashSet::new(),
+            None,
+            None,
+            &mut in_flight,
+            now
+        ));
+        assert!(!in_flight, "Full error must leave decode_in_flight false for retry");
+
+        let (open_tx, _open_rx) = mpsc::channel(1);
+        assert!(try_request_decoded(
+            &open_tx,
+            HashSet::new(),
+            None,
+            None,
+            &mut in_flight,
+            now
+        ));
+        assert!(in_flight, "Ok(()) must set decode_in_flight true");
+
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        in_flight = false;
+        assert!(
+            !try_request_decoded(
+                &closed_tx,
+                HashSet::new(),
+                None,
+                None,
+                &mut in_flight,
+                now
+            ),
+            "Closed channel must return false so broadcaster exits cleanly"
+        );
+        assert!(!in_flight);
+    }
 }
