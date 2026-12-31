@@ -699,10 +699,11 @@ async fn broadcaster_slow_source_does_not_stall_current_playback() {
     let cache_dir = dir.path().join("cache");
     std::fs::create_dir_all(&music_dir).expect("create music dir");
 
-    // 3.5s Track A generates index.m3u8 + seg_000000.ts all by itself at -hls_time 3.
+    // 8.0s Track A comfortably crosses multiple -hls_time 3 boundaries so ffmpeg flushes
+    // index.m3u8 + seg_000000.ts while stdin remains open (even on newer ffmpeg muxers).
     let wav_a = music_dir.join("fast_a.wav");
     let wav_b = music_dir.join("slow_b.wav");
-    write_pcm16_wav(&wav_a, &synth_sine_stereo(220.0, 3.5, 0.2), SAMPLE_RATE, 2);
+    write_pcm16_wav(&wav_a, &synth_sine_stereo(220.0, 8.0, 0.2), SAMPLE_RATE, 2);
     write_pcm16_wav(&wav_b, &synth_sine_stereo(330.0, 0.5, 0.2), SAMPLE_RATE, 2);
 
     let pool = db::init_pool("sqlite::memory:").await.expect("init db");
