@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use sqlx::{FromRow, SqlitePool};
 use tracing::debug;
 
@@ -36,12 +36,17 @@ pub async fn build_hourly_profile_at(
     }
 
     let cutoff = now - Duration::days(LOOKBACK_DAYS);
+    // 1-day margin covers arbitrary RFC 3339 timezone offsets and fractional-second ordering;
+    // the exact UTC cutoff is enforced after parsing below.
+    let sql_lower_bound = (cutoff - Duration::days(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let rows: Vec<ListenRow> = sqlx::query_as(
         "SELECT l.played_at, l.track_key, t.artist, l.skipped, a.bpm \
          FROM listens l \
          INNER JOIN tracks t ON t.track_key = l.track_key \
-         LEFT JOIN audio_analysis a ON a.track_key = l.track_key",
+         LEFT JOIN audio_analysis a ON a.track_key = l.track_key \
+         WHERE l.played_at >= ?",
     )
+    .bind(&sql_lower_bound)
     .fetch_all(pool)
     .await?;
 

@@ -302,10 +302,56 @@ fn camelot_compatible_handles_exact_relative_wraparound_and_invalid() {
     assert!(!camelot_compatible("", "8A"));
 }
 
+fn recent_utc_at_hour(days_ago: i64, hour: u32, minute: u32) -> String {
+    let target_date = (Utc::now() - Duration::days(days_ago)).date_naive();
+    target_date
+        .and_hms_opt(hour, minute, 0)
+        .expect("valid hour/minute")
+        .and_utc()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[tokio::test]
+async fn build_hourly_profile_excludes_over_365d_and_keeps_offsets_within_window() {
+    let pool = db::init_pool("sqlite::memory:").await.expect("init db");
+    let now: DateTime<Utc> = "2026-12-30T12:00:00Z".parse().expect("parse now");
+
+    seed_track(&pool, "t_exact", "Exact Cutoff", "Exact", None, None, None).await;
+    seed_track(&pool, "t_offset", "Offset Inside", "Offset", None, None, None).await;
+    seed_track(&pool, "t_just_old", "Just Expired", "JustOld", None, None, None).await;
+    seed_track(&pool, "t_very_old", "Very Old", "VeryOld", None, None, None).await;
+
+    // Exactly 365 days before now -> included.
+    seed_listen(&pool, "2025-12-30T12:00:00Z", "t_exact", 0).await;
+    // 364d 12h before now written with -12:00 offset -> UTC is 2025-12-31T00:00:00Z,
+    // wall-clock string starts with 2025-12-30T12:00:00-12:00 (passes SQL 1-day margin!).
+    seed_listen(&pool, "2025-12-30T12:00:00-12:00", "t_offset", 0).await;
+    // 365 days + 1 second before now -> passes SQL 1-day margin, excluded by exact Rust cutoff.
+    seed_listen(&pool, "2025-12-30T11:59:59Z", "t_just_old", 0).await;
+    // 400 days before now -> excluded by SQL pre-filter.
+    seed_listen(&pool, "2025-11-25T12:00:00Z", "t_very_old", 0).await;
+
+    let profile = build_hourly_profile_at(&pool, 12, now)
+        .await
+        .expect("noon profile");
+    assert!(profile.top_artists.iter().any(|(a, _)| a == "Exact"));
+    assert!(profile.top_artists.iter().all(|(a, _)| a != "JustOld"));
+    assert!(profile.top_artists.iter().all(|(a, _)| a != "VeryOld"));
+
+    let midnight_profile = build_hourly_profile_at(&pool, 0, now)
+        .await
+        .expect("midnight profile");
+    assert_eq!(midnight_profile.top_artists, vec![("Offset".to_owned(), 1.0)]);
+}
+
 #[tokio::test]
 async fn selector_prefers_camelot_compatible_and_avoids_last_25_played() {
     let pool = db::init_pool("sqlite::memory:").await.expect("init db");
-    let base: DateTime<Utc> = "2026-12-29T08:00:00Z".parse().expect("parse base");
+    let base: DateTime<Utc> = (Utc::now() - Duration::days(2))
+        .date_naive()
+        .and_hms_opt(8, 0, 0)
+        .expect("valid hour")
+        .and_utc();
 
     // Seed 25 recently played tracks (including a super-loved exact-key track that must be skipped).
     for i in 0..25 {
@@ -324,12 +370,12 @@ async fn selector_prefers_camelot_compatible_and_avoids_last_25_played() {
     // Two unplayed morning tracks: incompatible (3B) with 2 plays vs compatible (9A) with 1 play.
     seed_track(&pool, "unplayed_incompat", "Clash", "Other", None, None, None).await;
     seed_analysis(&pool, "unplayed_incompat", Some(90.0), Some("3B")).await;
-    seed_listen(&pool, "2026-12-28T08:10:00Z", "unplayed_incompat", 0).await;
-    seed_listen(&pool, "2026-12-27T08:10:00Z", "unplayed_incompat", 0).await;
+    seed_listen(&pool, &recent_utc_at_hour(3, 8, 10), "unplayed_incompat", 0).await;
+    seed_listen(&pool, &recent_utc_at_hour(4, 8, 10), "unplayed_incompat", 0).await;
 
     seed_track(&pool, "unplayed_compat", "Flow", "Morning", None, None, None).await;
     seed_analysis(&pool, "unplayed_compat", Some(88.0), Some("9A")).await;
-    seed_listen(&pool, "2026-12-28T08:20:00Z", "unplayed_compat", 0).await;
+    seed_listen(&pool, &recent_utc_at_hour(3, 8, 20), "unplayed_compat", 0).await;
 
     let last = AnalyzedTrack {
         track_key: "seed_last".to_owned(),
@@ -347,7 +393,11 @@ async fn selector_prefers_camelot_compatible_and_avoids_last_25_played() {
 #[tokio::test]
 async fn selector_falls_back_to_oldest_when_all_tracks_in_recent_25() {
     let pool = db::init_pool("sqlite::memory:").await.expect("init db");
-    let base: DateTime<Utc> = "2026-12-29T08:00:00Z".parse().expect("parse base");
+    let base: DateTime<Utc> = (Utc::now() - Duration::days(2))
+        .date_naive()
+        .and_hms_opt(8, 0, 0)
+        .expect("valid hour")
+        .and_utc();
 
     for i in 0..5 {
         let key = format!("only_{i}");
@@ -390,7 +440,7 @@ async fn selector_applies_70_30_split_and_falls_back_when_no_discovery() {
         Some("USGEM0000001"),
     )
     .await;
-    seed_listen(&pool, "2026-12-29T08:15:00Z", "fav_1", 0).await;
+    seed_listen(&pool, &recent_utc_at_hour(2, 8, 15), "fav_1", 0).await;
 
     let discoveries = vec![
         DiscoveryCandidate {
@@ -425,7 +475,7 @@ async fn selector_applies_70_30_split_and_falls_back_when_no_discovery() {
     assert_eq!(disc.isrc.as_deref(), Some("USGEM0000001"));
 
     // When discovery track is recently played, selector picks next unmatched discovery candidate.
-    seed_play_history(&pool, "existing_disc", "2026-12-30T08:00:00Z").await;
+    seed_play_history(&pool, "existing_disc", &recent_utc_at_hour(1, 8, 0)).await;
     let new_disc = select_next_track_with_discovery(&pool, 8, None, &discoveries, 0.90)
         .await
         .expect("unmatched discovery pick");
@@ -443,6 +493,42 @@ async fn selector_applies_70_30_split_and_falls_back_when_no_discovery() {
 }
 
 #[tokio::test]
+async fn selector_generates_distinct_keys_for_non_ascii_discovery_candidates() {
+    let pool = db::init_pool("sqlite::memory:").await.expect("init db");
+    let discoveries = vec![
+        DiscoveryCandidate {
+            title: "群青日和".to_owned(),
+            artist: "東京事変".to_owned(),
+            score: 0.95,
+            source: "lastfm".to_owned(),
+        },
+        DiscoveryCandidate {
+            title: "Группа крови".to_owned(),
+            artist: "Кино".to_owned(),
+            score: 0.80,
+            source: "listenbrainz".to_owned(),
+        },
+    ];
+
+    let first = select_next_track_with_discovery(&pool, 8, None, &discoveries, 0.85)
+        .await
+        .expect("first non-ascii discovery");
+    assert_eq!(first.track_key, "discovery:東京事変:群青日和");
+    assert!(first.is_discovery);
+
+    seed_play_history(&pool, &first.track_key, &recent_utc_at_hour(1, 8, 0)).await;
+
+    let second = select_next_track_with_discovery(&pool, 8, None, &discoveries, 0.85)
+        .await
+        .expect("second non-ascii discovery");
+    assert_eq!(second.track_key, "discovery:кино:группа-крови");
+    assert!(second.is_discovery);
+    assert_ne!(first.track_key, second.track_key);
+    assert_ne!(first.track_key, "discovery::");
+    assert_ne!(second.track_key, "discovery::");
+}
+
+#[tokio::test]
 async fn selector_avoids_repeating_last_track_back_to_back_when_alternatives_exist() {
     let pool = db::init_pool("sqlite::memory:").await.expect("init db");
     seed_track(&pool, "solo", "Solo", "Artist", None, None, None).await;
@@ -457,8 +543,8 @@ async fn selector_avoids_repeating_last_track_back_to_back_when_alternatives_exi
     assert_eq!(single.track_key, "solo");
 
     seed_track(&pool, "alt", "Alt", "Artist", None, None, None).await;
-    seed_listen(&pool, "2026-12-29T10:00:00Z", "solo", 0).await;
-    seed_listen(&pool, "2026-12-28T10:00:00Z", "solo", 0).await;
+    seed_listen(&pool, &recent_utc_at_hour(2, 10, 0), "solo", 0).await;
+    seed_listen(&pool, &recent_utc_at_hour(3, 10, 0), "solo", 0).await;
     let next = select_next_track(&pool, 10, Some(&last))
         .await
         .expect("avoid repeating last track");

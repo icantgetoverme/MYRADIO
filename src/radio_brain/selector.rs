@@ -24,7 +24,11 @@ struct TrackRow {
 
 /// Selects the next track for `hour` using a 70/30 favorites/discovery cadence,
 /// avoiding the last 25 played tracks and boosting Camelot-compatible transitions.
-/// Falls back to favorites when no discovery candidates are available.
+///
+/// This function runs offline with no external discovery candidates (`&[]`), so it
+/// falls back to favorites; callers wanting live 70/30 discovery should fetch
+/// candidates via [`super::discovery::fetch_similar_tracks`] and pass them to
+/// [`select_next_track_with_discovery`].
 pub async fn select_next_track(
     pool: &SqlitePool,
     hour: u8,
@@ -309,8 +313,10 @@ fn slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = false;
     for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
