@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
 use reqwest::header::USER_AGENT;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::process::Command;
@@ -16,7 +17,54 @@ const DEFAULT_ACOUSTID_BASE_URL: &str = "https://api.acoustid.org";
 const DEFAULT_FPCALC_BIN: &str = "fpcalc";
 const MUSICBRAINZ_USER_AGENT: &str = "spotify-radio/0.1.0 (https://github.com/spotify-radio)";
 const REQUEST_TIMEOUT_SECS: u64 = 8;
+const FPCALC_TIMEOUT_SECS: u64 = 10;
 const MIN_ACOUSTID_SCORE: f64 = 0.5;
+const MAX_MB_DETAIL_CALLS: usize = 3;
+const MAX_ODESLI_CALLS: usize = 5;
+const MUSIC_RELATION_HOSTS: &[&str] = &[
+    "open.spotify.com",
+    "music.apple.com",
+    "youtube.com",
+    "youtu.be",
+    "music.youtube.com",
+    "soundcloud.com",
+    "deezer.com",
+    "tidal.com",
+    "bandcamp.com",
+    "audius.co",
+    "music.amazon.com",
+];
+
+#[derive(Debug, Clone, Copy)]
+struct LookupBudget {
+    mb_detail_remaining: usize,
+    odesli_remaining: usize,
+}
+
+impl LookupBudget {
+    fn new() -> Self {
+        Self {
+            mb_detail_remaining: MAX_MB_DETAIL_CALLS,
+            odesli_remaining: MAX_ODESLI_CALLS,
+        }
+    }
+
+    fn take_mb_detail(&mut self) -> bool {
+        if self.mb_detail_remaining == 0 {
+            return false;
+        }
+        self.mb_detail_remaining -= 1;
+        true
+    }
+
+    fn take_odesli(&mut self) -> bool {
+        if self.odesli_remaining == 0 {
+            return false;
+        }
+        self.odesli_remaining -= 1;
+        true
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
@@ -147,13 +195,17 @@ pub async fn resolve_spotify_url_with_endpoints(
         return Ok(Some(url.to_owned()));
     }
 
+    let mut budget = LookupBudget::new();
+
     if let Some(ext_url) = track
         .external_url
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        if let Some(url) = lookup_odesli(client, endpoints.odesli_base_url, ext_url).await {
+        if let Some(url) =
+            lookup_odesli(client, endpoints.odesli_base_url, ext_url, &mut budget).await
+        {
             return Ok(Some(url));
         }
     }
@@ -165,6 +217,7 @@ pub async fn resolve_spotify_url_with_endpoints(
         track.isrc.as_deref(),
         Some(track.artist.as_str()),
         Some(track.title.as_str()),
+        &mut budget,
     )
     .await
     {
@@ -173,7 +226,9 @@ pub async fn resolve_spotify_url_with_endpoints(
 
     if track.isrc.is_none() {
         if let Some(key) = acoustid_key.map(str::trim).filter(|k| !k.is_empty()) {
-            if let Some(url) = resolve_via_acoustid(client, endpoints, &track.path, key).await {
+            if let Some(url) =
+                resolve_via_acoustid(client, endpoints, &track.path, key, &mut budget).await
+            {
                 return Ok(Some(url));
             }
         }
@@ -188,6 +243,25 @@ fn is_valid_spotify_track_url(url: &str) -> bool {
     };
     let track_id = rest.split(['?', '/', '#']).next().unwrap_or("");
     !track_id.is_empty() && track_id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_allowed_music_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    MUSIC_RELATION_HOSTS.iter().any(|allowed| {
+        host_lower == *allowed
+            || host_lower
+                .strip_suffix(allowed)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 fn is_valid_mbid(mbid: &str) -> bool {
@@ -207,7 +281,17 @@ fn escape_lucene_phrase(value: &str) -> String {
     escaped
 }
 
-async fn lookup_odesli(client: &Client, odesli_base_url: &str, target_url: &str) -> Option<String> {
+async fn lookup_odesli(
+    client: &Client,
+    odesli_base_url: &str,
+    target_url: &str,
+    budget: &mut LookupBudget,
+) -> Option<String> {
+    if !budget.take_odesli() {
+        debug!("Odesli lookup cap reached; skipping remaining URLs");
+        return None;
+    }
+
     let url = format!(
         "{}/v1-alpha.1/links",
         odesli_base_url.trim_end_matches('/')
@@ -250,11 +334,12 @@ async fn resolve_via_musicbrainz(
     isrc: Option<&str>,
     artist: Option<&str>,
     title: Option<&str>,
+    budget: &mut LookupBudget,
 ) -> Option<String> {
     if let Some(clean_isrc) = isrc.map(normalize_isrc).filter(|s| !s.is_empty()) {
         let query = format!("isrc:{clean_isrc}");
         if let Some(url) =
-            search_and_resolve_mb_query(client, mb_base_url, odesli_base_url, &query).await
+            search_and_resolve_mb_query(client, mb_base_url, odesli_base_url, &query, budget).await
         {
             return Some(url);
         }
@@ -270,7 +355,7 @@ async fn resolve_via_musicbrainz(
             escape_lucene_phrase(title)
         );
         if let Some(url) =
-            search_and_resolve_mb_query(client, mb_base_url, odesli_base_url, &query).await
+            search_and_resolve_mb_query(client, mb_base_url, odesli_base_url, &query, budget).await
         {
             return Some(url);
         }
@@ -284,12 +369,17 @@ async fn search_and_resolve_mb_query(
     mb_base_url: &str,
     odesli_base_url: &str,
     query: &str,
+    budget: &mut LookupBudget,
 ) -> Option<String> {
+    if budget.mb_detail_remaining == 0 {
+        return None;
+    }
+
     let url = format!("{}/ws/2/recording", mb_base_url.trim_end_matches('/'));
     let response = match client
         .get(&url)
         .header(USER_AGENT, MUSICBRAINZ_USER_AGENT)
-        .query(&[("query", query), ("fmt", "json"), ("limit", "5")])
+        .query(&[("query", query), ("fmt", "json"), ("limit", "3")])
         .send()
         .await
     {
@@ -313,8 +403,12 @@ async fn search_and_resolve_mb_query(
     };
 
     for recording in search.recordings {
+        if budget.mb_detail_remaining == 0 {
+            break;
+        }
         if let Some(url) =
-            resolve_mb_recording_id(client, mb_base_url, odesli_base_url, &recording.id).await
+            resolve_mb_recording_id(client, mb_base_url, odesli_base_url, &recording.id, budget)
+                .await
         {
             return Some(url);
         }
@@ -328,9 +422,10 @@ async fn resolve_mb_recording_id(
     mb_base_url: &str,
     odesli_base_url: &str,
     mbid: &str,
+    budget: &mut LookupBudget,
 ) -> Option<String> {
     let trimmed = mbid.trim();
-    if !is_valid_mbid(trimmed) {
+    if !is_valid_mbid(trimmed) || !budget.take_mb_detail() {
         return None;
     }
 
@@ -364,6 +459,7 @@ async fn resolve_mb_recording_id(
         }
     };
 
+    let mut seen = HashSet::new();
     let mut fallback_urls = Vec::new();
     for rel in detail.relations {
         let Some(resource) = rel.url.and_then(|u| u.resource) else {
@@ -373,7 +469,7 @@ async fn resolve_mb_recording_id(
         if is_valid_spotify_track_url(resource) {
             return Some(resource.to_owned());
         }
-        if resource.starts_with("https://") || resource.starts_with("http://") {
+        if is_allowed_music_url(resource) && seen.insert(resource.to_owned()) {
             fallback_urls.push(resource.to_owned());
         }
     }
@@ -384,6 +480,7 @@ async fn resolve_mb_recording_id(
             || u.contains("tidal.com")
             || u.contains("soundcloud.com")
             || u.contains("audius.co")
+            || u.contains("music.amazon.com")
         {
             0
         } else {
@@ -392,7 +489,12 @@ async fn resolve_mb_recording_id(
     });
 
     for candidate_url in fallback_urls {
-        if let Some(spotify_url) = lookup_odesli(client, odesli_base_url, &candidate_url).await {
+        if budget.odesli_remaining == 0 {
+            break;
+        }
+        if let Some(spotify_url) =
+            lookup_odesli(client, odesli_base_url, &candidate_url, budget).await
+        {
             return Some(spotify_url);
         }
     }
@@ -400,21 +502,22 @@ async fn resolve_mb_recording_id(
     None
 }
 
-async fn resolve_via_acoustid(
-    client: &Client,
-    endpoints: &IdentityEndpoints<'_>,
+async fn run_fpcalc_with_timeout(
+    fpcalc_bin: &str,
     audio_path: &Path,
-    acoustid_key: &str,
-) -> Option<String> {
-    let output = match Command::new(endpoints.fpcalc_bin)
-        .arg("-json")
-        .arg(audio_path)
-        .output()
-        .await
-    {
-        Ok(output) => output,
-        Err(err) => {
+    timeout: Duration,
+) -> Option<FpcalcOutput> {
+    let mut cmd = Command::new(fpcalc_bin);
+    cmd.arg("-json").arg(audio_path).kill_on_drop(true);
+
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
             debug!(error = %err, "fpcalc invocation failed; skipping AcoustID fallback");
+            return None;
+        }
+        Err(_) => {
+            warn!("fpcalc timed out; skipping AcoustID fallback");
             return None;
         }
     };
@@ -427,13 +530,28 @@ async fn resolve_via_acoustid(
         return None;
     }
 
-    let fp: FpcalcOutput = match serde_json::from_slice(&output.stdout) {
-        Ok(fp) => fp,
+    match serde_json::from_slice(&output.stdout) {
+        Ok(fp) => Some(fp),
         Err(err) => {
             debug!(error = %err, "failed to parse fpcalc JSON output");
-            return None;
+            None
         }
-    };
+    }
+}
+
+async fn resolve_via_acoustid(
+    client: &Client,
+    endpoints: &IdentityEndpoints<'_>,
+    audio_path: &Path,
+    acoustid_key: &str,
+    budget: &mut LookupBudget,
+) -> Option<String> {
+    let fp = run_fpcalc_with_timeout(
+        endpoints.fpcalc_bin,
+        audio_path,
+        Duration::from_secs(FPCALC_TIMEOUT_SECS),
+    )
+    .await?;
 
     let fingerprint = fp.fingerprint.trim();
     if !fp.duration.is_finite() || fp.duration <= 0.0 || fingerprint.is_empty() {
@@ -446,12 +564,13 @@ async fn resolve_via_acoustid(
         "{}/v2/lookup",
         endpoints.acoustid_base_url.trim_end_matches('/')
     );
+    // Space encodes as `+` in application/x-www-form-urlencoded so the wire query sends `meta=recordings+isrcs`.
     // Never log `acoustid_key`, the full URL, or the reqwest::Error Display text (it may embed query params).
     let response = match client
         .get(&url)
         .query(&[
             ("client", acoustid_key),
-            ("meta", "recordings+isrcs"),
+            ("meta", "recordings isrcs"),
             ("duration", duration_str.as_str()),
             ("fingerprint", fingerprint),
         ])
@@ -486,13 +605,16 @@ async fn resolve_via_acoustid(
         return None;
     }
 
-    payload.results.retain(|r| r.score.is_finite() && r.score >= MIN_ACOUSTID_SCORE);
     payload
         .results
-        .sort_by(|a, b| b.score.total_cmp(&a.score));
+        .retain(|r| r.score.is_finite() && r.score >= MIN_ACOUSTID_SCORE);
+    payload.results.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     for result in payload.results {
         for rec in result.recordings {
+            if budget.mb_detail_remaining == 0 {
+                return None;
+            }
             for isrc in rec.isrcs {
                 if let Some(url) = resolve_via_musicbrainz(
                     client,
@@ -501,6 +623,7 @@ async fn resolve_via_acoustid(
                     Some(&isrc),
                     None,
                     None,
+                    budget,
                 )
                 .await
                 {
@@ -513,6 +636,7 @@ async fn resolve_via_acoustid(
                     endpoints.musicbrainz_base_url,
                     endpoints.odesli_base_url,
                     mbid,
+                    budget,
                 )
                 .await
                 {
@@ -523,4 +647,39 @@ async fn resolve_via_acoustid(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fpcalc_times_out_and_returns_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotify-radio-fpcalc-timeout-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fpcalc-hang");
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let res = run_fpcalc_with_timeout(
+            script.to_str().unwrap(),
+            Path::new("/tmp/ignored.mp3"),
+            Duration::from_millis(120),
+        )
+        .await;
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hanging fpcalc should time out quickly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

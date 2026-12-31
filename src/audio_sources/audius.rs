@@ -18,8 +18,32 @@ const DEFAULT_AUDIUS_BASE_URL: &str = "https://api.audius.co";
 const DEFAULT_APP_NAME: &str = "spotify_radio";
 const REQUEST_TIMEOUT_SECS: u64 = 15;
 const MAX_TRACK_ID_LEN: usize = 128;
+const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const STALE_PART_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct PartFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AudiusSource {
@@ -107,10 +131,17 @@ impl AudiusSource {
 impl AudioSource for AudiusSource {
     /// Searches Audius for a matching track and streams it to the LRU-bounded cache.
     ///
-    /// API outages, non-2xx responses, timeouts, and missing matches degrade cleanly to `Ok(None)`
-    /// so callers can advance to the next candidate. Invalid track IDs and local filesystem errors
-    /// are returned as `Err(SourceError)`.
+    /// Setting `max_bytes == 0` disables caching/downloads and returns `Ok(None)`. Each download
+    /// is capped at `max_bytes.min(64 MiB)` and streamed into an RAII-guarded `.part` temp file.
+    /// API outages, non-2xx responses, timeouts, oversized streams, and missing matches degrade
+    /// cleanly to `Ok(None)` so callers can advance to the next candidate. Invalid track IDs and
+    /// local filesystem errors are returned as `Err(SourceError)`.
     async fn find(&self, candidate: &CandidateTrack) -> Result<Option<ResolvedAudio>, SourceError> {
+        if self.max_bytes == 0 {
+            debug!("Audius cache disabled (max_bytes == 0)");
+            return Ok(None);
+        }
+
         let query = format!("{} {}", candidate.artist.trim(), candidate.title.trim());
         let search_url = format!("{}/v1/tracks/search", self.base_url);
 
@@ -181,26 +212,24 @@ impl AudioSource for AudiusSource {
 
         tokio::fs::create_dir_all(&self.cache_dir).await?;
         let part_path = temp_part_path(&self.cache_dir, &safe_id);
+        let mut part_guard = PartFileGuard::new(part_path.clone());
+        let max_file_bytes = self.max_bytes.min(DEFAULT_MAX_DOWNLOAD_BYTES);
 
-        let write_result = stream_to_part_file(&mut stream_resp, &part_path).await;
+        let write_result = stream_to_part_file(&mut stream_resp, &part_path, max_file_bytes).await;
         match write_result {
             Ok(bytes_written) if bytes_written > 0 => {}
             Ok(_) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 warn!(track_id = %safe_id, "Audius stream returned empty body");
                 return Ok(None);
             }
             Err(err) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 warn!(track_id = %safe_id, error = %err, "failed while streaming Audius audio");
                 return Ok(None);
             }
         }
 
-        if let Err(err) = tokio::fs::rename(&part_path, &cache_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(SourceError::Io(err));
-        }
+        tokio::fs::rename(&part_path, &cache_path).await?;
+        part_guard.disarm();
 
         let cache_dir = self.cache_dir.clone();
         let max_bytes = self.max_bytes;
@@ -220,8 +249,9 @@ impl AudioSource for AudiusSource {
 
 /// Evicts the least-recently-used cached files in `cache_dir` until total size is <= `max_bytes`.
 ///
-/// In-flight `.part` temp files are ignored so active downloads are never deleted.
-/// Returns the total number of bytes removed.
+/// Recent in-flight `.part` temp files are preserved, while stale `.part` files older than
+/// 10 minutes are removed as crash leftovers (not counted in the returned cached-bytes total).
+/// Returns the total number of cached bytes removed.
 pub fn evict_cache_lru(cache_dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
     evict_cache_lru_except(cache_dir, max_bytes, None)
 }
@@ -241,21 +271,32 @@ fn evict_cache_lru_except(
         modified: SystemTime,
     }
 
+    let now = SystemTime::now();
     let mut entries = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for dir_entry in fs::read_dir(cache_dir)? {
         let dir_entry = dir_entry?;
         let path = dir_entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("part") {
-            continue;
-        }
         let metadata = match dir_entry.metadata() {
             Ok(meta) if meta.is_file() => meta,
             _ => continue,
         };
-        let len = metadata.len();
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+        if path.extension().and_then(|s| s.to_str()) == Some("part") {
+            let is_stale = now
+                .duration_since(modified)
+                .is_ok_and(|age| age >= STALE_PART_MAX_AGE);
+            if is_stale {
+                if let Err(err) = fs::remove_file(&path) {
+                    if err.kind() != ErrorKind::NotFound {
+                        warn!(path = %path.display(), error = %err, "failed to remove stale .part file");
+                    }
+                }
+            }
+            continue;
+        }
+        let len = metadata.len();
         total_bytes = total_bytes.saturating_add(len);
         entries.push(CacheEntry {
             path,
@@ -400,7 +441,17 @@ fn temp_part_path(cache_dir: &Path, safe_id: &str) -> PathBuf {
 async fn stream_to_part_file(
     response: &mut reqwest::Response,
     part_path: &Path,
+    max_file_bytes: u64,
 ) -> std::io::Result<u64> {
+    if let Some(content_len) = response.content_length() {
+        if content_len > max_file_bytes {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("Audius stream Content-Length {content_len} exceeds cap {max_file_bytes}"),
+            ));
+        }
+    }
+
     let mut file = tokio::fs::File::create(part_path).await?;
     let mut written: u64 = 0;
 
@@ -409,8 +460,17 @@ async fn stream_to_part_file(
         .await
         .map_err(|err| std::io::Error::other(err.to_string()))?
     {
+        let next = written.checked_add(chunk.len() as u64).ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "Audius stream size overflow")
+        })?;
+        if next > max_file_bytes {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("Audius stream exceeds per-file cap {max_file_bytes} bytes"),
+            ));
+        }
         file.write_all(&chunk).await?;
-        written = written.saturating_add(chunk.len() as u64);
+        written = next;
     }
 
     file.flush().await?;
@@ -427,5 +487,36 @@ fn touch_mtime(path: &Path) {
         Err(err) => {
             debug!(path = %path.display(), error = %err, "failed to open cache file to touch mtime");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_file_guard_removes_on_drop_and_keeps_when_disarmed() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotify-radio-part-guard-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let dropped_path = dir.join("dropped.part");
+        fs::write(&dropped_path, b"partial").unwrap();
+        {
+            let _guard = PartFileGuard::new(dropped_path.clone());
+        }
+        assert!(!dropped_path.exists(), "dropping armed guard must delete .part");
+
+        let kept_path = dir.join("kept.part");
+        fs::write(&kept_path, b"complete").unwrap();
+        {
+            let mut guard = PartFileGuard::new(kept_path.clone());
+            guard.disarm();
+        }
+        assert!(kept_path.exists(), "disarmed guard must preserve file");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

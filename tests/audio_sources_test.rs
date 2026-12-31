@@ -201,19 +201,40 @@ where
                 recorded.lock().expect("lock requests").push(req.clone());
 
                 let resp = handler(&req);
-                let mut head = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    resp.status,
-                    resp.reason,
-                    resp.body.len()
-                );
+                let is_chunked = resp
+                    .headers
+                    .iter()
+                    .any(|(name, value)| {
+                        name.eq_ignore_ascii_case("transfer-encoding")
+                            && value.eq_ignore_ascii_case("chunked")
+                    });
+                let mut head = if is_chunked {
+                    format!(
+                        "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+                        resp.status, resp.reason
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp.status,
+                        resp.reason,
+                        resp.body.len()
+                    )
+                };
                 for (name, value) in resp.headers {
                     head.push_str(&format!("{name}: {value}\r\n"));
                 }
                 head.push_str("\r\n");
 
                 let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(&resp.body).await;
+                if is_chunked {
+                    let chunk_head = format!("{:x}\r\n", resp.body.len());
+                    let _ = socket.write_all(chunk_head.as_bytes()).await;
+                    let _ = socket.write_all(&resp.body).await;
+                    let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                } else {
+                    let _ = socket.write_all(&resp.body).await;
+                }
                 let _ = socket.shutdown().await;
             });
         }
@@ -327,19 +348,26 @@ async fn local_library_falls_back_to_filename_and_handles_missing_dir() {
 }
 
 #[test]
-fn lru_eviction_removes_oldest_and_keeps_part_files() {
+fn lru_eviction_removes_oldest_and_keeps_fresh_part_files_while_cleaning_stale_parts() {
     let dir = TempDir::new("lru");
     let a = dir.path().join("audius-a.mp3");
     let b = dir.path().join("audius-b.mp3");
     let c = dir.path().join("audius-c.mp3");
-    let part = dir.path().join("audius-d.123.part");
+    let fresh_part = dir.path().join("audius-d.fresh.part");
+    let stale_part = dir.path().join("audius-e.stale.part");
 
     fs::write(&a, vec![1u8; 100]).unwrap();
     fs::write(&b, vec![2u8; 100]).unwrap();
     fs::write(&c, vec![3u8; 100]).unwrap();
-    fs::write(&part, vec![4u8; 50]).unwrap();
+    fs::write(&fresh_part, vec![4u8; 50]).unwrap();
+    fs::write(&stale_part, vec![5u8; 50]).unwrap();
 
-    set_mtime(&part, 10);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    set_mtime(&stale_part, now_secs.saturating_sub(11 * 60));
+    set_mtime(&fresh_part, now_secs);
     set_mtime(&a, 100);
     set_mtime(&b, 200);
     set_mtime(&c, 300);
@@ -349,13 +377,14 @@ fn lru_eviction_removes_oldest_and_keeps_part_files() {
     assert!(!a.exists(), "oldest file should be evicted");
     assert!(b.exists(), "middle file should remain");
     assert!(c.exists(), "newest file should remain");
-    assert!(part.exists(), "in-flight .part file must be preserved");
+    assert!(fresh_part.exists(), "recent in-flight .part file must be preserved");
+    assert!(!stale_part.exists(), "stale .part file older than 10m must be removed");
 
     let evicted_zero = evict_cache_lru(dir.path(), 0).expect("max_bytes=0 must not panic");
     assert_eq!(evicted_zero, 200);
     assert!(!b.exists());
     assert!(!c.exists());
-    assert!(part.exists());
+    assert!(fresh_part.exists());
 }
 
 #[tokio::test]
@@ -827,11 +856,12 @@ async fn identity_acoustid_fpcalc_fallback_and_graceful_errors() {
         resolved.as_deref(),
         Some("https://open.spotify.com/track/fpResolved77")
     );
-    assert!(requests
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.path.starts_with("/v2/lookup") && r.path.contains("duration=181")));
+    assert!(requests.lock().unwrap().iter().any(|r| {
+        r.path.starts_with("/v2/lookup")
+            && r.path.contains("duration=181")
+            && r.path.contains("meta=recordings+isrcs")
+            && !r.path.contains("%2B")
+    }));
 
     let missing_bin_endpoints = IdentityEndpoints {
         musicbrainz_base_url: &mock_url,
@@ -910,5 +940,235 @@ async fn identity_acoustid_fpcalc_fallback_and_graceful_errors() {
         .await
         .expect("acoustid 500 should degrade to Ok(None)"),
         None
+    );
+}
+
+#[tokio::test]
+async fn audius_source_rejects_oversized_streams_and_disables_cache_at_zero_max_bytes() {
+    let cache_dir = TempDir::new("audius-caps");
+    let client = reqwest::Client::new();
+
+    // Case 1: oversized Content-Length
+    let (cl_url, _) = spawn_mock_server(|req| {
+        if req.path.starts_with("/v1/tracks/search") {
+            MockResponse::json(
+                200,
+                "OK",
+                serde_json::json!({
+                    "data": [{
+                        "id": "BigCL",
+                        "title": "Huge",
+                        "user": { "name": "Artist", "handle": "artist" },
+                        "is_streamable": true
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            MockResponse::bytes(200, "OK", "audio/mpeg", vec![9u8; 500])
+        }
+    })
+    .await;
+    let cl_source = AudiusSource::with_client_and_base_url(
+        client.clone(),
+        &cl_url,
+        cache_dir.path().to_path_buf(),
+        200,
+    );
+    assert_eq!(
+        cl_source
+            .find(&candidate("Huge", "Artist", None))
+            .await
+            .expect("oversized Content-Length should degrade cleanly"),
+        None
+    );
+    assert!(fs::read_dir(cache_dir.path()).unwrap().next().is_none());
+
+    // Case 2: chunked response with no Content-Length exceeding max_bytes
+    let (chunked_url, _) = spawn_mock_server(|req| {
+        if req.path.starts_with("/v1/tracks/search") {
+            MockResponse::json(
+                200,
+                "OK",
+                serde_json::json!({
+                    "data": [{
+                        "id": "BigChunked",
+                        "title": "HugeChunked",
+                        "user": { "name": "Artist", "handle": "artist" },
+                        "is_streamable": true
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            MockResponse {
+                status: 200,
+                reason: "OK",
+                headers: vec![
+                    ("Content-Type", "audio/mpeg".to_owned()),
+                    ("Transfer-Encoding", "chunked".to_owned()),
+                ],
+                body: vec![8u8; 500],
+            }
+        }
+    })
+    .await;
+    let chunked_source = AudiusSource::with_client_and_base_url(
+        client.clone(),
+        &chunked_url,
+        cache_dir.path().to_path_buf(),
+        200,
+    );
+    assert_eq!(
+        chunked_source
+            .find(&candidate("HugeChunked", "Artist", None))
+            .await
+            .expect("oversized chunked stream should degrade cleanly"),
+        None
+    );
+    assert!(fs::read_dir(cache_dir.path()).unwrap().next().is_none());
+
+    // Case 3: max_bytes == 0 disables caching/downloads without hitting network
+    let (zero_url, zero_reqs) =
+        spawn_mock_server(|_| MockResponse::json(500, "Unexpected", "{}")).await;
+    let zero_source = AudiusSource::with_client_and_base_url(
+        client,
+        &zero_url,
+        cache_dir.path().to_path_buf(),
+        0,
+    );
+    assert_eq!(
+        zero_source
+            .find(&candidate("Anything", "Artist", None))
+            .await
+            .expect("max_bytes=0 should return Ok(None)"),
+        None
+    );
+    assert!(zero_reqs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn identity_filters_non_music_relations_dedups_and_caps_fanout() {
+    let mbid1 = "11111111-1111-1111-1111-111111111111";
+    let mbid2 = "22222222-2222-2222-2222-222222222222";
+    let mbid3 = "33333333-3333-3333-3333-333333333333";
+    let mbid4 = "44444444-4444-4444-4444-444444444444";
+    let mbid5 = "55555555-5555-5555-5555-555555555555";
+
+    let (mock_url, requests) = spawn_mock_server(move |req| {
+        if req.path.starts_with("/ws/2/recording?") {
+            MockResponse::json(
+                200,
+                "OK",
+                serde_json::json!({
+                    "recordings": [
+                        { "id": mbid1 },
+                        { "id": mbid2 },
+                        { "id": mbid3 },
+                        { "id": mbid4 },
+                        { "id": mbid5 }
+                    ]
+                })
+                .to_string(),
+            )
+        } else if req.path.starts_with(&format!("/ws/2/recording/{mbid1}")) {
+            MockResponse::json(
+                200,
+                "OK",
+                serde_json::json!({
+                    "id": mbid1,
+                    "relations": [
+                        { "url": { "resource": "https://en.wikipedia.org/wiki/Song" } },
+                        { "url": { "resource": "https://evil-deezer.com/track/1" } },
+                        { "url": { "resource": "https://www.deezer.com/track/1" } },
+                        { "url": { "resource": "https://www.deezer.com/track/1" } },
+                        { "url": { "resource": "https://music.apple.com/us/album/2" } },
+                        { "url": { "resource": "https://tidal.com/browse/track/3" } }
+                    ]
+                })
+                .to_string(),
+            )
+        } else if req.path.starts_with(&format!("/ws/2/recording/{mbid2}")) {
+            MockResponse::json(
+                200,
+                "OK",
+                serde_json::json!({
+                    "id": mbid2,
+                    "relations": [
+                        { "url": { "resource": "https://soundcloud.com/a/4" } },
+                        { "url": { "resource": "https://artist.bandcamp.com/track/5" } },
+                        { "url": { "resource": "https://www.youtube.com/watch?v=6" } },
+                        { "url": { "resource": "https://audius.co/a/7" } }
+                    ]
+                })
+                .to_string(),
+            )
+        } else if req.path.starts_with("/ws/2/recording/") {
+            MockResponse::json(
+                200,
+                "OK",
+                serde_json::json!({
+                    "relations": [
+                        { "url": { "resource": "https://youtu.be/8" } }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            MockResponse::json(404, "Not Found", "{}")
+        }
+    })
+    .await;
+
+    let track = ResolvedAudio {
+        path: PathBuf::from("/tmp/fanout.mp3"),
+        title: "Fanout".to_owned(),
+        artist: "Artist".to_owned(),
+        source_kind: "local".to_owned(),
+        source_ref: "/tmp/fanout.mp3".to_owned(),
+        isrc: None,
+        spotify_url: None,
+        cover_url: None,
+        external_url: None,
+    };
+
+    let client = reqwest::Client::new();
+    let endpoints = IdentityEndpoints {
+        musicbrainz_base_url: &mock_url,
+        odesli_base_url: &mock_url,
+        acoustid_base_url: &mock_url,
+        fpcalc_bin: "/nonexistent/fpcalc",
+    };
+
+    let resolved = resolve_spotify_url_with_endpoints(&client, &endpoints, &track, None)
+        .await
+        .expect("bounded fan-out should return Ok(None)");
+    assert_eq!(resolved, None);
+
+    let recorded = requests.lock().unwrap();
+    let mb_detail_calls = recorded
+        .iter()
+        .filter(|r| r.path.starts_with("/ws/2/recording/"))
+        .count();
+    let odesli_calls: Vec<_> = recorded
+        .iter()
+        .filter(|r| r.path.starts_with("/v1-alpha.1/links"))
+        .collect();
+
+    assert_eq!(mb_detail_calls, 3, "MusicBrainz detail calls must be capped at 3");
+    assert_eq!(odesli_calls.len(), 5, "Odesli calls must be capped at 5");
+    assert!(
+        odesli_calls
+            .iter()
+            .all(|r| !r.path.contains("wikipedia") && !r.path.contains("evil-deezer")),
+        "non-music and spoofed hosts must be skipped"
+    );
+    assert_eq!(
+        odesli_calls
+            .iter()
+            .filter(|r| r.path.contains("deezer.com%2Ftrack%2F1"))
+            .count(),
+        1,
+        "duplicate music relation URLs must be deduplicated"
     );
 }
