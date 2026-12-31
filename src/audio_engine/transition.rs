@@ -1,11 +1,14 @@
 use std::f64::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::analyzer::resample_stereo_linear;
-use super::{dj_slot, sanitize_sample, Biquad, EngineError, TrackBuffer, TransitionPlan, TransitionStyle, CHANNELS, SAMPLE_RATE};
+use super::{
+    dj_slot, drain_capped_stderr, sanitize_sample, wait_child_with_timeout, Biquad, EngineError,
+    TrackBuffer, TransitionPlan, TransitionStyle, CHANNELS, SAMPLE_RATE,
+};
 
 const MIN_BEATMATCH_DURATION_SECS: f64 = 32.0;
 const MAX_TEMPO_DIFF_RATIO: f64 = 0.10;
@@ -16,6 +19,9 @@ const MAX_OVERLAP_SECS: f64 = 16.0;
 const SHORT_FALLBACK_SECS: f64 = 2.0;
 const LIMITER_THRESHOLD: f32 = 0.75;
 const LIMITER_CEILING: f32 = 0.99;
+const ACTIVE_PEAK_THRESHOLD: f32 = 1e-3;
+const ACTIVE_SCAN_BLOCK_FRAMES: usize = 1024;
+const RUBBERBAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,7 +61,9 @@ pub fn render_transition(
 
     // Determine A's best exit bar (Rule 1) aligned to phrase/downbeat (Rule 2).
     let bar_secs_a = 4.0 * 60.0 / bpm_a;
-    let (exit_start_secs, exit_end_secs) = resolve_exit_bar(a, bar_secs_a, a_dur);
+    let Some((exit_start_secs, exit_end_secs)) = resolve_exit_bar(a, bar_secs_a, a_dur) else {
+        return Ok(render_short_fallback(a, b, dj_clip));
+    };
     let a_exit_start_src = secs_to_frame(exit_start_secs, a.sample_rate).min(a_total_frames.saturating_sub(1));
     let a_exit_end_src = secs_to_frame(exit_end_secs, a.sample_rate).clamp(a_exit_start_src + 1, a_total_frames);
 
@@ -109,8 +117,10 @@ pub fn render_transition(
     let b_slice = fit_stereo_frames(extract_stereo_44k(b, b_start_src, b_end_src), overlap_frames);
 
     // Rule 5: Bass swap EQ on A (< 200 Hz cut smoothly when B's kick enters).
-    let kick_frame = detect_kick_onset(&b_slice, effective_bpm);
-    apply_bass_swap_on_a(&mut loop_a, kick_frame, overlap_frames);
+    // Preserve A's bass when B has no kick so kickless/ambient intros don't create a low-end hole.
+    if let Some(kick_frame) = detect_kick_onset(&b_slice, effective_bpm) {
+        apply_bass_swap_on_a(&mut loop_a, kick_frame, overlap_frames);
+    }
 
     // Rule 4: OverlayQuietIntro vs Crossfade.
     let mut transition_pcm = vec![0.0f32; overlap_frames * CHANNELS];
@@ -139,10 +149,10 @@ pub fn render_transition(
         }
     }
 
-    // Rule 6: optional DJ voice ducking + master soft limiter.
+    // Rule 6: optional DJ voice ducking (unclamped) + master soft limiter.
     if let Some(clip) = dj_clip {
         if !clip.is_empty() {
-            dj_slot::mix_with_ducking(&mut transition_pcm, clip, SAMPLE_RATE, CHANNELS);
+            dj_slot::mix_with_ducking_unclamped(&mut transition_pcm, clip, SAMPLE_RATE, CHANNELS);
         }
     }
     soft_limit(&mut transition_pcm);
@@ -218,25 +228,54 @@ fn select_tempo_ratio(bpm_a: Option<f64>, bpm_b: Option<f64>) -> Option<f64> {
     }
 }
 
-fn resolve_exit_bar(a: &TrackBuffer, bar_secs: f64, a_dur: f64) -> (f64, f64) {
+fn find_last_active_frame(buf: &TrackBuffer) -> Option<usize> {
+    let total_frames = buf.samples.len() / buf.channels;
+    let mut end = total_frames;
+    while end > 0 {
+        let start = end.saturating_sub(ACTIVE_SCAN_BLOCK_FRAMES);
+        let mut active = false;
+        for frame in start..end {
+            let base = frame * buf.channels;
+            for ch in 0..buf.channels {
+                if sanitize_sample(buf.samples[base + ch]).abs() >= ACTIVE_PEAK_THRESHOLD {
+                    active = true;
+                    break;
+                }
+            }
+            if active {
+                return Some(end);
+            }
+        }
+        end = start;
+    }
+    None
+}
+
+fn resolve_exit_bar(a: &TrackBuffer, bar_secs: f64, a_dur: f64) -> Option<(f64, f64)> {
     if let (Some(start), Some(end)) = (a.analysis.best_exit_bar_start, a.analysis.best_exit_bar_end)
     {
         if start.is_finite() && end.is_finite() && start >= 0.0 && end > start && end <= a_dur {
-            return (start, end);
+            return Some((start, end));
         }
     }
 
-    // Phrase-aligned fallback bar inside the trailing portion of A.
+    // Avoid slicing trailing dead silence / fade-out when earlier audio exists;
+    // return None if the entire track is silent so caller falls back safely.
+    let last_active = find_last_active_frame(a)?;
+    let effective_dur = (last_active as f64 / a.sample_rate as f64).min(a_dur);
+
     let phrase_secs = 4.0 * bar_secs;
     let anchor = a.analysis.downbeat_offset_secs.rem_euclid(bar_secs);
-    let target_start = (a_dur - phrase_secs).max(0.0);
+    let target_start = (effective_dur - phrase_secs).max(0.0);
     let k = ((target_start - anchor) / bar_secs).floor().max(0.0);
-    let start = (anchor + k * bar_secs).clamp(0.0, (a_dur - bar_secs).max(0.0));
-    let end = (start + bar_secs).min(a_dur);
+    let start = (anchor + k * bar_secs).clamp(0.0, (effective_dur - bar_secs).max(0.0));
+    let end = (start + bar_secs).min(effective_dur);
     if end > start {
-        (start, end)
+        Some((start, end))
+    } else if effective_dur > 0.0 {
+        Some(((effective_dur - 2.0).max(0.0), effective_dur))
     } else {
-        ((a_dur - 2.0).max(0.0), a_dur)
+        None
     }
 }
 
@@ -317,17 +356,17 @@ fn fit_stereo_frames(mut pcm: Vec<f32>, target_frames: usize) -> Vec<f32> {
     pcm
 }
 
-fn detect_kick_onset(b_stereo: &[f32], bpm: f64) -> usize {
+fn detect_kick_onset(b_stereo: &[f32], bpm: f64) -> Option<usize> {
     let frames = b_stereo.len() / CHANNELS;
     if frames == 0 {
-        return 0;
+        return None;
     }
     let beat_frames = ((60.0 / bpm.max(40.0)) * SAMPLE_RATE as f64).round() as usize;
     let scan_frames = (beat_frames * 2).min(frames).min((1.5 * SAMPLE_RATE as f64) as usize);
     let hop = (SAMPLE_RATE as usize / 100).max(1);
     let hops = scan_frames / hop;
     if hops == 0 {
-        return frames / 4;
+        return None;
     }
 
     let mut lp = Biquad::butterworth_lowpass(180.0, SAMPLE_RATE as f64);
@@ -350,15 +389,15 @@ fn detect_kick_onset(b_stereo: &[f32], bpm: f64) -> usize {
     }
 
     if peak < 0.02 {
-        return frames / 4;
+        return None;
     }
 
     let threshold = peak * 0.30;
-    if let Some((idx, _)) = energies.iter().enumerate().find(|(_, &e)| e >= threshold) {
-        (idx * hop).min(frames / 2)
-    } else {
-        frames / 4
-    }
+    energies
+        .iter()
+        .enumerate()
+        .find(|(_, &e)| e >= threshold)
+        .map(|(idx, _)| (idx * hop).min(frames / 2))
 }
 
 fn apply_bass_swap_on_a(loop_a: &mut [f32], kick_frame: usize, overlap_frames: usize) {
@@ -419,9 +458,13 @@ fn render_echo_out_drop(
         .filter(|b| *b > 0.0 && b.is_finite())
         .map(|bpm| (4.0 * 60.0 / bpm).clamp(1.5, 4.0))
         .unwrap_or(2.5);
-    let a_tail_src = secs_to_frame(tail_secs, a.sample_rate).min(a_total_frames);
-    let a_body_end_frame = a_total_frames.saturating_sub(a_tail_src);
-    let a_tail_44k = extract_stereo_44k(a, a_body_end_frame, a_total_frames);
+    let Some(effective_end_frame) = find_last_active_frame(a) else {
+        return render_short_fallback(a, b, dj_clip);
+    };
+    let tail_end_frame = effective_end_frame.min(a_total_frames);
+    let a_tail_src = secs_to_frame(tail_secs, a.sample_rate).min(tail_end_frame);
+    let a_body_end_frame = tail_end_frame.saturating_sub(a_tail_src);
+    let a_tail_44k = extract_stereo_44k(a, a_body_end_frame, tail_end_frame);
     let tail_frames = a_tail_44k.len() / CHANNELS;
     let decay_frames = (1.5 * SAMPLE_RATE as f64).round() as usize;
     let echo_total_frames = tail_frames + decay_frames;
@@ -484,7 +527,7 @@ fn render_echo_out_drop(
 
     if let Some(clip) = dj_clip {
         if !clip.is_empty() {
-            dj_slot::mix_with_ducking(&mut transition_pcm, clip, SAMPLE_RATE, CHANNELS);
+            dj_slot::mix_with_ducking_unclamped(&mut transition_pcm, clip, SAMPLE_RATE, CHANNELS);
         }
     }
     soft_limit(&mut transition_pcm);
@@ -536,7 +579,7 @@ fn render_short_fallback(
 
     if let Some(clip) = dj_clip {
         if !clip.is_empty() {
-            dj_slot::mix_with_ducking(&mut transition_pcm, clip, SAMPLE_RATE, CHANNELS);
+            dj_slot::mix_with_ducking_unclamped(&mut transition_pcm, clip, SAMPLE_RATE, CHANNELS);
         }
     }
     soft_limit(&mut transition_pcm);
@@ -587,18 +630,31 @@ fn stretch_with_rubberband(input_stereo: &[f32], tempo_ratio: f64) -> Result<Vec
     write_wav_f32(in_guard.path(), input_stereo, SAMPLE_RATE, CHANNELS as u16)?;
 
     let ratio_arg = format!("{tempo_ratio:.6}");
-    let output = Command::new("rubberband")
+    let mut child = Command::new("rubberband")
         .args(["-q", "-T", &ratio_arg])
         .arg(in_guard.path())
         .arg(out_guard.path())
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_handle = child.stderr.take().map(drain_capped_stderr);
+    let status = wait_child_with_timeout(&mut child, RUBBERBAND_TIMEOUT)?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let Some(exit_status) = status else {
         return Err(EngineError::Tool(format!(
-            "rubberband exited with {}: {}",
-            output.status,
-            stderr.trim()
+            "rubberband timed out after {}s",
+            RUBBERBAND_TIMEOUT.as_secs()
+        )));
+    };
+
+    if !exit_status.success() {
+        return Err(EngineError::Tool(format!(
+            "rubberband exited with {exit_status}: {stderr}"
         )));
     }
 

@@ -10,6 +10,20 @@ const MAX_SAFE_PEAK: f32 = 0.99;
 /// Mixes `dj_clip` over interleaved `music` while smoothly attenuating `music`
 /// by ~10 dB during active voice segments, clamping output safely to avoid clipping.
 pub fn mix_with_ducking(music: &mut [f32], dj_clip: &[f32], sample_rate: u32, channels: usize) {
+    mix_with_ducking_unclamped(music, dj_clip, sample_rate, channels);
+    for sample in music {
+        *sample = sanitize_sample(*sample).clamp(-MAX_SAFE_PEAK, MAX_SAFE_PEAK);
+    }
+}
+
+/// Mixes `dj_clip` over interleaved `music` with smooth ~10 dB ducking without clamping,
+/// letting the master soft limiter shape peaks smoothly above the threshold.
+pub(crate) fn mix_with_ducking_unclamped(
+    music: &mut [f32],
+    dj_clip: &[f32],
+    sample_rate: u32,
+    channels: usize,
+) {
     if music.is_empty() || dj_clip.is_empty() || sample_rate == 0 || channels == 0 {
         return;
     }
@@ -64,7 +78,7 @@ pub fn mix_with_ducking(music: &mut [f32], dj_clip: &[f32], sample_rate: u32, ch
             } else {
                 0.0
             };
-            music[base + ch] = (m + v).clamp(-MAX_SAFE_PEAK, MAX_SAFE_PEAK);
+            music[base + ch] = m + v;
         }
     }
 }

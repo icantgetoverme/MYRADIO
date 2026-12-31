@@ -1,7 +1,10 @@
 use std::f64::consts::PI;
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -11,8 +14,12 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use super::{sanitize_sample, AudioAnalysis, Biquad, EngineError, TrackBuffer, CHANNELS, SAMPLE_RATE};
+use super::{
+    drain_capped_stderr, sanitize_sample, wait_child_with_timeout, AudioAnalysis, Biquad,
+    EngineError, TrackBuffer, CHANNELS, SAMPLE_RATE,
+};
 
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
 const LUFS_FLOOR: f64 = -70.0;
 const ABSOLUTE_GATE_LUFS: f64 = -70.0;
 const RELATIVE_GATE_OFFSET_LU: f64 = 10.0;
@@ -240,7 +247,7 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>, EngineError> {
 }
 
 fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, EngineError> {
-    let output = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
         .args([
@@ -254,28 +261,81 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>, EngineError> {
             &CHANNELS.to_string(),
             "pipe:1",
         ])
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| EngineError::Decode("failed to capture ffmpeg stdout".to_string()))?;
+    let stderr_handle = child.stderr.take().map(drain_capped_stderr);
+
+    // Stream raw f32le bytes directly into Vec<f32> (carrying partial 4-byte frames across reads)
+    // to avoid holding both the raw byte stdout and decoded float buffer in RAM on e2-micro.
+    let stdout_handle = thread::spawn(move || -> Result<Vec<f32>, std::io::Error> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut rem = [0u8; 4];
+        let mut rem_len = 0usize;
+
+        loop {
+            let n = stdout.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            if rem_len > 0 {
+                let take = (4 - rem_len).min(n);
+                rem[rem_len..rem_len + take].copy_from_slice(&buf[..take]);
+                rem_len += take;
+                offset = take;
+                if rem_len == 4 {
+                    out.push(sanitize_sample(f32::from_le_bytes(rem)));
+                    rem_len = 0;
+                }
+            }
+            let (chunks, tail) = buf[offset..n].as_chunks::<4>();
+            out.reserve(chunks.len());
+            for &chunk in chunks {
+                out.push(sanitize_sample(f32::from_le_bytes(chunk)));
+            }
+            if !tail.is_empty() {
+                rem[..tail.len()].copy_from_slice(tail);
+                rem_len = tail.len();
+            }
+        }
+        let aligned_len = out.len() - (out.len() % CHANNELS);
+        out.truncate(aligned_len);
+        Ok(out)
+    });
+
+    let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+    let decoded = stdout_handle
+        .join()
+        .map_err(|_| EngineError::Decode("ffmpeg stdout reader panicked".to_string()))?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let Some(exit_status) = status else {
         return Err(EngineError::Decode(format!(
-            "ffmpeg exited with {}: {}",
-            output.status,
-            stderr.trim()
+            "ffmpeg timed out after {}s",
+            FFMPEG_TIMEOUT.as_secs()
+        )));
+    };
+
+    if !exit_status.success() {
+        return Err(EngineError::Decode(format!(
+            "ffmpeg exited with {exit_status}: {stderr}"
         )));
     }
 
-    if output.stdout.len() < 8 {
+    let out = decoded?;
+    if out.len() < CHANNELS {
         return Err(EngineError::Decode("ffmpeg returned empty PCM".to_string()));
     }
-
-    let mut out = Vec::with_capacity(output.stdout.len() / 4);
-    for &chunk in output.stdout.as_chunks::<4>().0 {
-        let val = f32::from_le_bytes(chunk);
-        out.push(sanitize_sample(val));
-    }
-    let aligned_len = out.len() - (out.len() % CHANNELS);
-    out.truncate(aligned_len);
     Ok(out)
 }
 

@@ -597,6 +597,208 @@ fn render_transition_integrates_dj_clip_ducking_and_soft_limit() {
 }
 
 #[test]
+fn dj_clip_with_hot_music_soft_limits_instead_of_hard_clipping() {
+    let frames = 36 * SAMPLE_RATE as usize;
+    let make_hot = |amp: f32| {
+        let mut t = track_from_pcm(vec![amp; frames * CHANNELS]);
+        t.analysis.bpm = Some(120.0);
+        t.analysis.downbeat_offset_secs = 0.0;
+        t.analysis.best_exit_bar_start = Some(28.0);
+        t.analysis.best_exit_bar_end = Some(30.0);
+        t.analysis.intro_lufs = t.analysis.global_lufs;
+        t
+    };
+
+    // Short 0.25 s voice clip at start so gain recovers to 1.0 well before midpoint.
+    let dj_frames = SAMPLE_RATE as usize / 4;
+    let mut dj_clip = vec![0.0f32; dj_frames * CHANNELS];
+    for f in 0..dj_frames {
+        let s = (2.0 * PI * 320.0 * f as f64 / SAMPLE_RATE as f64).sin() as f32 * 0.2;
+        dj_clip[f * 2] = s;
+        dj_clip[f * 2 + 1] = s;
+    }
+
+    // Equal-power midpoint sums both tracks by sqrt(2) ~= 1.414, so amp=0.80 -> ~1.13
+    // and amp=1.20 -> ~1.70. Pre-clamping to 0.99 would flatten both to identical output.
+    let mid_a = make_hot(0.80);
+    let mid_b = make_hot(0.80);
+    let hot_a = make_hot(1.20);
+    let hot_b = make_hot(1.20);
+
+    let plan_mid = transition::render_transition(&mid_a, &mid_b, Some(&dj_clip)).expect("mid");
+    let plan_hot = transition::render_transition(&hot_a, &hot_b, Some(&dj_clip)).expect("hot");
+
+    assert!(plan_mid
+        .transition_pcm
+        .iter()
+        .all(|s| s.is_finite() && s.abs() <= 0.99));
+    assert!(plan_hot
+        .transition_pcm
+        .iter()
+        .all(|s| s.is_finite() && s.abs() <= 0.99));
+
+    let sample_frame = plan_mid.total_transition_frames / 2;
+    let v_mid = plan_mid.transition_pcm[sample_frame * CHANNELS];
+    let v_hot = plan_hot.transition_pcm[sample_frame * CHANNELS];
+    assert!(
+        v_hot > v_mid + 0.01 && v_hot <= 0.99,
+        "expected smooth soft-limiter knee preserving peak ordering (not hard-clip flat-top): mid={v_mid}, hot={v_hot}"
+    );
+}
+
+#[test]
+fn bass_swap_skipped_when_b_has_no_kick() {
+    let frames = 40 * SAMPLE_RATE as usize;
+    let mut pcm_a = vec![0.0f32; frames * CHANNELS];
+    let mut pcm_b = vec![0.0f32; frames * CHANNELS];
+    for frame in 0..frames {
+        let t = frame as f64 / SAMPLE_RATE as f64;
+        let sa = (2.0 * PI * 60.0 * t).sin() * 0.4 + (2.0 * PI * 3000.0 * t).sin() * 0.3;
+        pcm_a[frame * 2] = sa as f32;
+        pcm_a[frame * 2 + 1] = sa as f32;
+        // Kickless high-frequency ambient pad on B (low-band energy far below 0.02).
+        let sb = (2.0 * PI * 2000.0 * t).sin() * 0.05;
+        pcm_b[frame * 2] = sb as f32;
+        pcm_b[frame * 2 + 1] = sb as f32;
+    }
+
+    let mut a = track_from_pcm(pcm_a);
+    let mut b = track_from_pcm(pcm_b);
+    a.analysis.bpm = Some(120.0);
+    a.analysis.downbeat_offset_secs = 0.0;
+    a.analysis.best_exit_bar_start = Some(32.0);
+    a.analysis.best_exit_bar_end = Some(34.0);
+    b.analysis.bpm = Some(120.0);
+    b.analysis.downbeat_offset_secs = 0.0;
+    b.analysis.intro_lufs = b.analysis.global_lufs;
+
+    let plan = transition::render_transition(&a, &b, None).expect("kickless render");
+    assert_eq!(plan.style, TransitionStyle::Crossfade);
+
+    let s = plan.total_transition_frames * 55 / 100;
+    let e = plan.total_transition_frames * 80 / 100;
+    let low_mag = dft_magnitude(&plan.transition_pcm, s, e, 60.0);
+    let high_mag = dft_magnitude(&plan.transition_pcm, s, e, 3000.0);
+    assert!(
+        low_mag > high_mag * 0.90,
+        "expected A's 60 Hz bass preserved when B has no kick: low={low_mag}, high={high_mag}"
+    );
+}
+
+#[test]
+fn silent_trailing_track_avoids_dead_silence_and_all_silent_uses_short_fallback() {
+    let frames = 40 * SAMPLE_RATE as usize;
+    let mut tail_silent = vec![0.0f32; frames * CHANNELS];
+    // Real audio only in [0..10s]; [10..40s] is dead silence.
+    let active_end = 10 * SAMPLE_RATE as usize;
+    let active = synth_click_track(120.0, 10.0, 0.5);
+    tail_silent[..active.len()].copy_from_slice(&active);
+
+    let mut a = track_from_pcm(tail_silent);
+    a.analysis.bpm = Some(120.0);
+    a.analysis.downbeat_offset_secs = 0.0;
+    a.analysis.best_exit_bar_start = None;
+    a.analysis.best_exit_bar_end = None;
+
+    let mut b = track_from_pcm(synth_click_track(120.0, 40.0, 0.5));
+    b.analysis.bpm = Some(120.0);
+    b.analysis.intro_lufs = b.analysis.global_lufs;
+
+    let xfade = transition::render_transition(&a, &b, None).expect("trailing-silent xfade");
+    assert_eq!(xfade.style, TransitionStyle::Crossfade);
+    assert!(
+        xfade.a_body_end_frame < active_end,
+        "expected exit bar before trailing silence ({active_end}), got {}",
+        xfade.a_body_end_frame
+    );
+
+    // Also verify EchoOutDrop skips trailing silence when BPM gaps trigger echo-out.
+    let mut b_gap = b.clone();
+    b_gap.analysis.bpm = Some(135.0);
+    let echo = transition::render_transition(&a, &b_gap, None).expect("trailing-silent echo");
+    assert_eq!(echo.style, TransitionStyle::EchoOutDrop);
+    assert!(
+        echo.a_body_end_frame < active_end,
+        "expected echo tail before trailing silence ({active_end}), got {}",
+        echo.a_body_end_frame
+    );
+
+    // Entirely silent >= 32 s track A must fall back cleanly to ShortFallback without panic.
+    let mut all_silent = track_from_pcm(vec![0.0f32; frames * CHANNELS]);
+    all_silent.analysis.bpm = Some(120.0);
+    let fallback = transition::render_transition(&all_silent, &b, None).expect("all-silent");
+    assert_eq!(fallback.style, TransitionStyle::ShortFallback);
+    assert_eq!(fallback.applied_tempo_ratio, None);
+    let fallback_echo =
+        transition::render_transition(&all_silent, &b_gap, None).expect("all-silent echo");
+    assert_eq!(fallback_echo.style, TransitionStyle::ShortFallback);
+}
+
+#[test]
+fn missing_and_zero_bpm_trigger_echo_out_drop() {
+    let base_a = track_from_pcm(synth_tonal_groove(120.0, 40.0, &[110.0, 220.0], 0.5));
+    let base_b = track_from_pcm(synth_tonal_groove(120.0, 40.0, &[146.83, 293.66], 0.5));
+
+    for bad_bpm in [None, Some(0.0)] {
+        let mut a = base_a.clone();
+        a.analysis.bpm = bad_bpm;
+        let plan_a = transition::render_transition(&a, &base_b, None).expect("bad bpm A");
+        assert_eq!(plan_a.style, TransitionStyle::EchoOutDrop);
+        assert_eq!(plan_a.applied_tempo_ratio, None);
+
+        let mut b = base_b.clone();
+        b.analysis.bpm = bad_bpm;
+        let plan_b = transition::render_transition(&base_a, &b, None).expect("bad bpm B");
+        assert_eq!(plan_b.style, TransitionStyle::EchoOutDrop);
+        assert_eq!(plan_b.applied_tempo_ratio, None);
+    }
+}
+
+#[test]
+fn just_over_10_percent_bpm_gap_triggers_echo_out_drop() {
+    let mut a = track_from_pcm(synth_tonal_groove(120.0, 40.0, &[110.0, 220.0], 0.5));
+    let mut b = track_from_pcm(synth_tonal_groove(135.0, 40.0, &[146.83, 293.66], 0.5));
+    a.analysis.bpm = Some(120.0);
+    b.analysis.bpm = Some(135.0); // 12.5% > 10%
+
+    let plan = transition::render_transition(&a, &b, None).expect("120->135 render");
+    assert_eq!(plan.style, TransitionStyle::EchoOutDrop);
+    assert_eq!(plan.applied_tempo_ratio, None);
+}
+
+#[test]
+fn ffmpeg_streaming_fallback_decodes_aiff_file() {
+    let aiff_path = unique_temp_wav("fallback").with_extension("aiff");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+        ])
+        .arg(&aiff_path)
+        .status()
+        .expect("run ffmpeg to generate test AIFF");
+    assert!(status.success(), "ffmpeg failed generating AIFF fixture");
+
+    let decoded = analyzer::decode_to_track_buffer(&aiff_path);
+    let _ = std::fs::remove_file(&aiff_path);
+
+    let buf = decoded.expect("streaming ffmpeg fallback should decode AIFF");
+    assert_eq!(buf.sample_rate, SAMPLE_RATE);
+    assert_eq!(buf.channels, CHANNELS);
+    assert!(buf.samples.len() >= SAMPLE_RATE as usize * CHANNELS / 2);
+    assert!((buf.analysis.duration_secs - 1.0).abs() < 0.1);
+}
+
+#[test]
 fn analyze_pcm_errors_on_missing_or_corrupt_file() {
     let missing = unique_temp_wav("does_not_exist");
     assert!(analyzer::analyze_pcm(&missing).is_err());

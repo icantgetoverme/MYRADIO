@@ -3,6 +3,10 @@ pub mod dj_slot;
 pub mod transition;
 
 use std::f64::consts::PI;
+use std::io::Read;
+use std::process::{Child, ChildStderr, ExitStatus};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -138,5 +142,49 @@ impl Biquad {
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
         y
+    }
+}
+
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Drains a child's stderr pipe on a background thread, retaining at most 64 KiB
+/// so noisy tools cannot block on a full pipe or blow memory on `e2-micro`.
+pub(crate) fn drain_capped_stderr(mut stderr: ChildStderr) -> JoinHandle<String> {
+    thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_STDERR_BYTES {
+                        let remaining = MAX_STDERR_BYTES - captured.len();
+                        captured.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
+    })
+}
+
+/// Waits for `child` up to `timeout`; kills and reaps it and returns `Ok(None)` on timeout.
+pub(crate) fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<Option<ExitStatus>, std::io::Error> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(CHILD_POLL_INTERVAL.min(deadline - now));
     }
 }
