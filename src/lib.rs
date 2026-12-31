@@ -1,3 +1,4 @@
+pub mod audio_sources;
 pub mod config;
 pub mod db;
 pub mod radio_brain;
