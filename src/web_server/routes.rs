@@ -3,9 +3,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
@@ -132,15 +133,18 @@ fn make_now_playing_stream(
     )
 }
 
-pub async fn import_history(
+pub async fn require_bearer_auth(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request<Body>,
+    next: Next,
 ) -> Response {
-    if !is_bearer_authorized(&headers, &state.config.admin_token) {
+    if !is_bearer_authorized(request.headers(), &state.config.admin_token) {
         return unauthorized_response();
     }
+    next.run(request).await
+}
 
+pub async fn import_history(State(state): State<AppState>, body: Bytes) -> Response {
     match import_history_json(&state.pool, &body).await {
         Ok(stats) => (StatusCode::OK, Json(stats)).into_response(),
         Err(SyncError::Json(_)) => (
@@ -172,11 +176,7 @@ pub async fn import_history(
     }
 }
 
-pub async fn spotify_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_bearer_authorized(&headers, &state.config.admin_token) {
-        return unauthorized_response();
-    }
-
+pub async fn spotify_login(State(state): State<AppState>) -> Response {
     let Some((client_id, _client_secret, redirect_uri)) = spotify_oauth_config(&state) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

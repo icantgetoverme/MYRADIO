@@ -140,9 +140,16 @@ pub fn router(state: AppState) -> Router {
     let app_js_file = ServeFile::new(state.web_dir.join("app.js"));
     let style_css_file = ServeFile::new(state.web_dir.join("style.css"));
 
-    let import_route = Router::new()
-        .route("/admin/import-history", post(routes::import_history))
-        .layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT_BYTES));
+    let admin_routes = Router::new()
+        .route(
+            "/admin/import-history",
+            post(routes::import_history).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT_BYTES)),
+        )
+        .route("/admin/spotify/login", get(routes::spotify_login))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::require_bearer_auth,
+        ));
 
     let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         // Log only method and path (omit query string so OAuth code/state never reach logs).
@@ -161,8 +168,7 @@ pub fn router(state: AppState) -> Router {
         .route("/stream/{seg}", get(routes::stream_segment))
         .route("/api/now-playing", get(routes::now_playing))
         .route("/api/events", get(routes::events_sse))
-        .merge(import_route)
-        .route("/admin/spotify/login", get(routes::spotify_login))
+        .merge(admin_routes)
         .route("/admin/spotify/callback", get(routes::spotify_callback))
         .layer(middleware::from_fn(nosniff_header))
         .layer(trace_layer)

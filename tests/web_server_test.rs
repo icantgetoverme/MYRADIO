@@ -333,6 +333,80 @@ async fn import_history_requires_valid_bearer_token_and_persists_listens() {
 }
 
 #[tokio::test]
+async fn import_history_rejects_unauthorized_before_reading_body() {
+    use std::task::Poll;
+
+    let h = setup_harness("import-preauth", false, None).await;
+    let app = web_server::router(h.state.clone());
+
+    for (case_label, auth_header, content_length) in [
+        ("missing auth", None, None),
+        ("wrong bearer", Some("Bearer wrong-token"), None),
+        ("oversized missing auth", None, Some("100000000")),
+        ("oversized wrong bearer", Some("Bearer wrong-token"), Some("100000000")),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_clone = polls.clone();
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |_cx| {
+            let count = polls_clone.fetch_add(1, Ordering::SeqCst);
+            if count == 0 {
+                Poll::Ready(Some(Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                    b"[]",
+                ))))
+            } else {
+                Poll::Ready(None)
+            }
+        }));
+
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/admin/import-history")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = auth_header {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        if let Some(len) = content_length {
+            builder = builder.header(header::CONTENT_LENGTH, len);
+        }
+
+        let resp = app.clone().oneshot(builder.body(body).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "case {case_label}: expected 401 before body read"
+        );
+        assert_eq!(
+            resp.headers().get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
+            Some("Bearer"),
+            "case {case_label}: missing WWW-Authenticate: Bearer"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "case {case_label}: request body stream was polled before Bearer auth!"
+        );
+    }
+
+    let login_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/spotify/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        login_resp
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+}
+
+#[tokio::test]
 async fn now_playing_is_public_and_omits_tokens() {
     let h = setup_harness("now-playing", true, None).await;
     sqlx::query(
