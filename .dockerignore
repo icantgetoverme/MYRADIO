@@ -1,0 +1,15 @@
+.git/
+.github/
+.superpowers/
+docs/
+target/
+data/
+hls/
+cache/
+music/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal

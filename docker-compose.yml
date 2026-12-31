@@ -1,0 +1,23 @@
+services:
+  spotify-radio:
+    image: ghcr.io/icantgetoverme/myradio:latest
+    # To build locally instead of pulling from GHCR (not recommended on e2-micro):
+    # build: .
+    container_name: spotify-radio
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ./data:/app/data
+      - ./hls:/app/hls
+      - ./cache:/app/cache
+      - ./music:/app/music:ro
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
