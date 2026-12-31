@@ -1,3 +1,5 @@
+use std::fmt;
+
 use thiserror::Error;
 
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
@@ -7,7 +9,7 @@ const DEFAULT_HLS_DIR: &str = "./hls";
 const DEFAULT_CACHE_DIR: &str = "./cache";
 const DEFAULT_CACHE_MAX_MB: u64 = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub bind_addr: String,
     pub database_url: String,
@@ -21,6 +23,34 @@ pub struct Config {
     pub spotify_redirect_uri: Option<String>,
     pub lastfm_api_key: Option<String>,
     pub acoustid_api_key: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("database_url", &self.database_url)
+            .field("admin_token", &"[REDACTED]")
+            .field("local_music_dir", &self.local_music_dir)
+            .field("hls_dir", &self.hls_dir)
+            .field("cache_dir", &self.cache_dir)
+            .field("cache_max_mb", &self.cache_max_mb)
+            .field("spotify_client_id", &self.spotify_client_id)
+            .field(
+                "spotify_client_secret",
+                &self.spotify_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("spotify_redirect_uri", &self.spotify_redirect_uri)
+            .field(
+                "lastfm_api_key",
+                &self.lastfm_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "acoustid_api_key",
+                &self.acoustid_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

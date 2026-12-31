@@ -1,5 +1,11 @@
+use std::path::PathBuf;
+
+use spotify_radio::audio_engine;
 use spotify_radio::config::Config;
 use spotify_radio::db;
+use spotify_radio::spotify_sync::poller;
+use spotify_radio::web_server::{self, AppState};
+use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -10,12 +16,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     let pool = db::init_pool(&config.database_url).await?;
 
-    tracing::info!(
-        bind_addr = %config.bind_addr,
-        database_url = %config.database_url,
-        "spotify-radio initialized"
-    );
+    poller::spawn_poller(pool.clone(), config.clone());
 
+    let sources = audio_engine::default_sources(&config);
+    let broadcaster = audio_engine::spawn_broadcaster(pool.clone(), config.clone(), sources);
+
+    let bind_addr = config.bind_addr.clone();
+    let state = AppState::new(pool.clone(), config, broadcaster, PathBuf::from("web"));
+    let app = web_server::router(state);
+
+    let listener = TcpListener::bind(&bind_addr).await?;
+    tracing::info!(bind_addr = %bind_addr, "spotify-radio web server listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    tracing::info!("shutting down spotify-radio");
     pool.close().await;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "failed to install Ctrl+C signal handler");
+    }
 }

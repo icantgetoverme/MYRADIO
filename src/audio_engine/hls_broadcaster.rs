@@ -65,6 +65,18 @@ pub struct BroadcasterHandle {
 }
 
 impl BroadcasterHandle {
+    pub fn from_channels(
+        hls_dir: PathBuf,
+        events_tx: broadcast::Sender<NowPlayingEvent>,
+        current_rx: watch::Receiver<Option<NowPlayingEvent>>,
+    ) -> Self {
+        Self {
+            hls_dir,
+            events_tx,
+            current_rx,
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<NowPlayingEvent> {
         self.events_tx.subscribe()
     }

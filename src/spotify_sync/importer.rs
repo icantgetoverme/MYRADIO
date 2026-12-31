@@ -1,11 +1,11 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::{insert_listen, non_empty_trimmed, normalize_played_at, parse_spotify_track_uri, SyncError};
 
 const SHORT_SKIP_THRESHOLD_MS: i64 = 30_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ImportStats {
     pub imported: usize,
     pub skipped_non_music: usize,
