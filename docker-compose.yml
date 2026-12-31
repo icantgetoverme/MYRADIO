@@ -1,7 +1,6 @@
 services:
   spotify-radio:
-    # Replace OWNER/REPO with your GitHub repository path (lowercase).
-    image: ghcr.io/OWNER/REPO:latest
+    image: ghcr.io/icantgetoverme/myradio:latest
     # To build locally instead of pulling from GHCR (not recommended on e2-micro):
     # build: .
     container_name: spotify-radio
