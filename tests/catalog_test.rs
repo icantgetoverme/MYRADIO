@@ -164,13 +164,39 @@ async fn audius_trending_filters_invalid_and_long_tracks_and_resolves_directly()
             "/v1/tracks/trending",
             get(|Query(params): Query<HashMap<String, String>>| async move {
                 assert_eq!(params.get("genre").map(String::as_str), Some("Electronic"));
+                assert_eq!(params.get("time").map(String::as_str), Some("month"));
                 Json(json!({
                     "data": [
                         {
+                            "id": "aud_low_effort",
+                            "title": "hip hop beat take 2",
+                            "user": { "name": "Acoustic Chemist", "is_verified": false },
+                            "duration": 140,
+                            "play_count": 12,
+                            "favorite_count": 0,
+                            "repost_count": 0,
+                            "is_streamable": true
+                        },
+                        {
+                            "id": "aud_unlisted",
+                            "title": "Secret Draft",
+                            "user": { "name": "Artist" },
+                            "duration": 180,
+                            "play_count": 5000,
+                            "is_unlisted": true,
+                            "is_streamable": true
+                        },
+                        {
                             "id": "aud_good_1",
                             "title": "Pulse",
-                            "user": { "name": "SynthMaker" },
+                            "user": { "name": "SynthMaker", "is_verified": false },
                             "duration": 210,
+                            "play_count": 3089,
+                            "favorite_count": 55,
+                            "repost_count": 40,
+                            "is_available": true,
+                            "is_unlisted": false,
+                            "is_delete": false,
                             "is_streamable": true,
                             "artwork": { "480x480": "https://img.example/pulse.jpg" }
                         },
@@ -179,6 +205,7 @@ async fn audius_trending_filters_invalid_and_long_tracks_and_resolves_directly()
                             "title": "1 Hour Set",
                             "user": { "name": "DJ Long" },
                             "duration": 3600,
+                            "play_count": 9000,
                             "is_streamable": true
                         },
                         {

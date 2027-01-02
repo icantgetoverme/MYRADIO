@@ -21,7 +21,9 @@ const REQUEST_TIMEOUT_SECS: u64 = 15;
 const MAX_TRACK_ID_LEN: usize = 128;
 const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(10 * 60);
-const MIN_SEED_DURATION_SECS: u64 = 30;
+const MIN_SEED_PLAYS: u64 = 250;
+const MIN_SEED_FAVORITES: u64 = 10;
+const MIN_SEED_REPOSTS: u64 = 5;
 const MAX_SEED_DURATION_SECS: u64 = 15 * 60;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +74,12 @@ struct AudiusTrack {
     artwork: Option<AudiusArtwork>,
     isrc: Option<String>,
     duration: Option<u64>,
+    play_count: Option<u64>,
+    favorite_count: Option<u64>,
+    repost_count: Option<u64>,
+    is_available: Option<bool>,
+    is_unlisted: Option<bool>,
+    is_delete: Option<bool>,
     #[serde(default = "default_streamable")]
     is_streamable: bool,
 }
@@ -80,6 +88,7 @@ struct AudiusTrack {
 struct AudiusUser {
     name: String,
     handle: Option<String>,
+    is_verified: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,13 +138,15 @@ impl AudiusSource {
             max_bytes,
         }
     }
-    /// Fetches weekly trending streamable Audius tracks (filtered to 30s..=15m for DJ engine safety).
+    /// Fetches monthly trending streamable Audius tracks, filtering unavailable/unlisted/deleted
+    /// entries, tracks outside 45s..=15m, and low-engagement uploads (when metrics are present),
+    /// then sorting by engagement score before taking `limit`.
     pub async fn fetch_trending_tracks(&self, genre: Option<&str>, limit: usize) -> Vec<SeedTrack> {
         let url = format!("{}/v1/tracks/trending", self.base_url);
         let mut req = self
             .client
             .get(&url)
-            .query(&[("time", "week"), ("app_name", self.app_name.as_str())]);
+            .query(&[("time", "month"), ("app_name", self.app_name.as_str())]);
         if let Some(g) = genre.map(str::trim).filter(|g| !g.is_empty()) {
             req = req.query(&[("genre", g)]);
         }
@@ -165,16 +176,23 @@ impl AudiusSource {
             }
         };
 
-        payload
+        let mut ranked: Vec<(u64, SeedTrack)> = payload
             .data
             .into_iter()
-            .filter(|track| track.is_streamable)
+            .filter(|track| {
+                track.is_streamable
+                    && track.is_available != Some(false)
+                    && track.is_unlisted != Some(true)
+                    && track.is_delete != Some(true)
+            })
             .filter(|track| {
                 track
                     .duration
-                    .is_none_or(|d| (MIN_SEED_DURATION_SECS..=MAX_SEED_DURATION_SECS).contains(&d))
+                    .is_none_or(|d| (45..=MAX_SEED_DURATION_SECS).contains(&d))
             })
+            .filter(meets_audius_quality_bar)
             .filter_map(|track| {
+                let score = audius_engagement_score(&track);
                 let safe_id = sanitize_track_id(&track.id).ok()?;
                 let title = track.title.trim().to_owned();
                 let artist = track.user.name.trim().to_owned();
@@ -184,19 +202,32 @@ impl AudiusSource {
                 let cover_url = track
                     .artwork
                     .and_then(|art| art.medium.or(art.large).or(art.small));
-                Some(SeedTrack {
-                    track_key: format!("audius:{safe_id}"),
-                    title,
-                    artist,
-                    album: None,
-                    duration_ms: track.duration.map(|d| (d as i64).saturating_mul(1000)),
-                    isrc: track.isrc,
-                    cover_url,
-                    source_kind: "audius".to_owned(),
-                    source_ref: safe_id,
-                })
+                Some((
+                    score,
+                    SeedTrack {
+                        track_key: format!("audius:{safe_id}"),
+                        title,
+                        artist,
+                        album: None,
+                        duration_ms: track.duration.map(|d| (d as i64).saturating_mul(1000)),
+                        isrc: track.isrc,
+                        cover_url,
+                        source_kind: "audius".to_owned(),
+                        source_ref: safe_id,
+                    },
+                ))
             })
+            .collect();
+
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.track_key.cmp(&b.1.track_key))
+        });
+
+        ranked
+            .into_iter()
             .take(limit)
+            .map(|(_, track)| track)
             .collect()
     }
 
@@ -595,6 +626,36 @@ pub(crate) fn touch_mtime(path: &Path) {
             debug!(path = %path.display(), error = %err, "failed to open cache file to touch mtime");
         }
     }
+}
+
+fn meets_audius_quality_bar(track: &AudiusTrack) -> bool {
+    let has_metrics = track.play_count.is_some()
+        || track.favorite_count.is_some()
+        || track.repost_count.is_some();
+    if !has_metrics {
+        return true;
+    }
+    track.user.is_verified == Some(true)
+        || track.play_count.unwrap_or(0) >= MIN_SEED_PLAYS
+        || track.favorite_count.unwrap_or(0) >= MIN_SEED_FAVORITES
+        || track.repost_count.unwrap_or(0) >= MIN_SEED_REPOSTS
+}
+
+fn audius_engagement_score(track: &AudiusTrack) -> u64 {
+    let plays = track.play_count.unwrap_or(0) / 10;
+    let favs = track.favorite_count.unwrap_or(0).saturating_mul(10);
+    let reposts = track.repost_count.unwrap_or(0).saturating_mul(15);
+    let verified_bonus = if track.user.is_verified == Some(true) {
+        500
+    } else {
+        0
+    };
+    let artwork_bonus = if track.artwork.is_some() { 50 } else { 0 };
+    plays
+        .saturating_add(favs)
+        .saturating_add(reposts)
+        .saturating_add(verified_bonus)
+        .saturating_add(artwork_bonus)
 }
 
 #[cfg(test)]

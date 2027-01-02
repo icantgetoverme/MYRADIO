@@ -307,6 +307,11 @@ async fn lookup_odesli(
     if response.status() == StatusCode::NOT_FOUND {
         return None;
     }
+    if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN
+    {
+        debug!(status = %response.status(), "Odesli lookup requires authentication; skipping");
+        return None;
+    }
     if !response.status().is_success() {
         warn!(status = %response.status(), "Odesli lookup returned non-success status");
         return None;
