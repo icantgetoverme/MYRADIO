@@ -145,6 +145,7 @@ pub fn router(state: AppState) -> Router {
             "/admin/import-history",
             post(routes::import_history).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT_BYTES)),
         )
+        .route("/admin/missing-tracks", get(routes::missing_tracks))
         .route("/admin/spotify/login", get(routes::spotify_login))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

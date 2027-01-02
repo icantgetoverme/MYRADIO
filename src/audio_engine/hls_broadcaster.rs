@@ -1835,6 +1835,7 @@ mod tests {
             lastfm_api_key: None,
             acoustid_api_key: None,
             jamendo_client_id: None,
+            audius_trending_enabled: false,
             audius_genres: Vec::new(),
         };
 

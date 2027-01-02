@@ -71,6 +71,7 @@ fn test_config(hls_dir: &Path, with_spotify: bool) -> Config {
         lastfm_api_key: Some("secret-lastfm-key-99".to_owned()),
         acoustid_api_key: Some("secret-acoustid-key-88".to_owned()),
         jamendo_client_id: None,
+        audius_trending_enabled: false,
         audius_genres: Vec::new(),
     }
 }
@@ -1060,3 +1061,91 @@ fn binary_exits_gracefully_on_sigterm() {
         "expected graceful shutdown log line on SIGTERM"
     );
 }
+
+#[tokio::test]
+async fn missing_tracks_requires_auth_and_lists_unresolved_by_listen_count() {
+    let dir = TempDirGuard::new("missing_tracks");
+    let pool = db::init_pool("sqlite::memory:").await.expect("init db");
+    let (events_tx, _) = broadcast::channel(8);
+    let (_current_tx, current_rx) = watch::channel(None);
+    let broadcaster = BroadcasterHandle::from_channels(dir.path().to_path_buf(), events_tx, current_rx);
+    let state = AppState::new(
+        pool.clone(),
+        test_config(dir.path(), false),
+        broadcaster,
+        PathBuf::from("web"),
+    );
+    let app = web_server::router(state);
+
+    // Seed resolved track (must be excluded), missing track with 1 listen, and missing track with 3 listens.
+    sqlx::query(
+        "INSERT INTO tracks (track_key, title, artist, source_kind, source_ref) \
+         VALUES ('local:1', 'Has Audio', 'Local Artist', 'local', '/app/music/a.flac')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tracks (track_key, title, artist, spotify_url) \
+         VALUES ('spotify:track:low', 'Low Plays', 'Artist A', 'https://open.spotify.com/track/low')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tracks (track_key, title, artist, spotify_url) \
+         VALUES ('spotify:track:high', 'High Plays', 'Artist B', 'https://open.spotify.com/track/high')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO listens (played_at, track_key, ms_played) VALUES ('2027-01-01T10:00:00Z', 'spotify:track:low', 180000)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        sqlx::query("INSERT INTO listens (played_at, track_key, ms_played) VALUES (?, 'spotify:track:high', 180000)")
+            .bind(format!("2027-01-01T11:0{i}:00Z"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Unauthenticated request must return 401.
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/missing-tracks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated request returns unresolved tracks ordered by listen count desc.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/missing-tracks")
+                .header(header::AUTHORIZATION, format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["count"], 2);
+    assert_eq!(json["tracks"][0]["track_key"], "spotify:track:high");
+    assert_eq!(json["tracks"][0]["listen_count"], 3);
+    assert_eq!(
+        json["tracks"][0]["suggested_filename"],
+        "Artist B - High Plays"
+    );
+    assert_eq!(json["tracks"][1]["track_key"], "spotify:track:low");
+    assert_eq!(json["tracks"][1]["listen_count"], 1);
+}
+

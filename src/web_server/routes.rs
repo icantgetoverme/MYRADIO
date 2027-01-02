@@ -176,6 +176,75 @@ pub async fn import_history(State(state): State<AppState>, body: Bytes) -> Respo
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct MissingTrackRow {
+    track_key: String,
+    artist: String,
+    title: String,
+    album: Option<String>,
+    isrc: Option<String>,
+    spotify_url: Option<String>,
+    listen_count: i64,
+}
+
+#[derive(serde::Serialize)]
+struct MissingTrackItem {
+    track_key: String,
+    artist: String,
+    title: String,
+    album: Option<String>,
+    isrc: Option<String>,
+    spotify_url: Option<String>,
+    listen_count: i64,
+    suggested_filename: String,
+}
+
+pub async fn missing_tracks(State(state): State<AppState>) -> Response {
+    let rows: Result<Vec<MissingTrackRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT t.track_key, t.artist, t.title, t.album, t.isrc, t.spotify_url, \
+                COUNT(l.id) AS listen_count \
+         FROM tracks t \
+         LEFT JOIN listens l ON l.track_key = t.track_key \
+         WHERE t.source_kind IS NULL OR TRIM(t.source_kind) = '' \
+            OR t.source_ref IS NULL OR TRIM(t.source_ref) = '' \
+         GROUP BY t.track_key \
+         ORDER BY listen_count DESC, t.updated_at DESC, t.artist ASC, t.title ASC",
+    )
+    .fetch_all(&state.pool)
+    .await;
+
+    match rows {
+        Ok(rows) => {
+            let tracks: Vec<MissingTrackItem> = rows
+                .into_iter()
+                .map(|row| {
+                    let suggested_filename = format!("{} - {}", row.artist, row.title);
+                    MissingTrackItem {
+                        track_key: row.track_key,
+                        artist: row.artist,
+                        title: row.title,
+                        album: row.album,
+                        isrc: row.isrc,
+                        spotify_url: row.spotify_url,
+                        listen_count: row.listen_count,
+                        suggested_filename,
+                    }
+                })
+                .collect();
+            let count = tracks.len();
+            (StatusCode::OK, Json(json!({ "count": count, "tracks": tracks }))).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "database error while listing missing tracks");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "database error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn spotify_login(State(state): State<AppState>) -> Response {
     let Some((client_id, _client_secret, redirect_uri)) = spotify_oauth_config(&state) else {
         return (

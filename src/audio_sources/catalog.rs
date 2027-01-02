@@ -82,23 +82,25 @@ pub async fn sync_catalog_once(
         });
     stats.local_indexed = upsert_seed_tracks(pool, &local_tracks).await;
 
-    let mut audius_tracks = Vec::new();
-    if config.audius_genres.is_empty() {
-        audius_tracks.extend(
-            audius
-                .fetch_trending_tracks(None, AUDIUS_PER_GENRE_LIMIT)
-                .await,
-        );
-    } else {
-        for genre in &config.audius_genres {
+    if config.audius_trending_enabled {
+        let mut audius_tracks = Vec::new();
+        if config.audius_genres.is_empty() {
             audius_tracks.extend(
                 audius
-                    .fetch_trending_tracks(Some(genre.as_str()), AUDIUS_PER_GENRE_LIMIT)
+                    .fetch_trending_tracks(None, AUDIUS_PER_GENRE_LIMIT)
                     .await,
             );
+        } else {
+            for genre in &config.audius_genres {
+                audius_tracks.extend(
+                    audius
+                        .fetch_trending_tracks(Some(genre.as_str()), AUDIUS_PER_GENRE_LIMIT)
+                        .await,
+                );
+            }
         }
+        stats.audius_seeded = upsert_seed_tracks(pool, &audius_tracks).await;
     }
-    stats.audius_seeded = upsert_seed_tracks(pool, &audius_tracks).await;
 
     if let Some(jamendo_src) = jamendo {
         let mut jamendo_tracks = Vec::new();

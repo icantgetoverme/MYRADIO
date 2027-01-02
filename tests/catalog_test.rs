@@ -77,6 +77,7 @@ fn config_defaults_hls_bitrate_to_320k_and_validates_overrides() {
     let base = Config::from_lookup(|k| (k == "ADMIN_TOKEN").then(|| "tok".to_owned()))
         .expect("default config");
     assert_eq!(base.hls_bitrate, "320k");
+    assert!(!base.audius_trending_enabled);
     assert_eq!(
         base.audius_genres,
         vec!["Hip-Hop/Rap", "Electronic", "Lo-Fi"]
@@ -86,15 +87,31 @@ fn config_defaults_hls_bitrate_to_320k_and_validates_overrides() {
     let custom = Config::from_lookup(|k| match k {
         "ADMIN_TOKEN" => Some("tok".to_owned()),
         "HLS_BITRATE" => Some("256K".to_owned()),
+        "AUDIUS_TRENDING_ENABLED" => Some("true".to_owned()),
         "AUDIUS_GENRES" => Some("Electronic, Trap , ".to_owned()),
         "JAMENDO_CLIENT_ID" => Some("jam-secret-id".to_owned()),
         _ => None,
     })
     .expect("custom config");
     assert_eq!(custom.hls_bitrate, "256k");
+    assert!(custom.audius_trending_enabled);
     assert_eq!(custom.audius_genres, vec!["Electronic", "Trap"]);
     assert_eq!(custom.jamendo_client_id.as_deref(), Some("jam-secret-id"));
     assert!(!format!("{custom:?}").contains("jam-secret-id"));
+
+    let bad_bool = Config::from_lookup(|k| match k {
+        "ADMIN_TOKEN" => Some("tok".to_owned()),
+        "AUDIUS_TRENDING_ENABLED" => Some("maybe".to_owned()),
+        _ => None,
+    })
+    .expect_err("should reject bad boolean");
+    assert!(matches!(
+        bad_bool,
+        ConfigError::InvalidValue {
+            var: "AUDIUS_TRENDING_ENABLED",
+            ..
+        }
+    ));
 
     for bad in ["320", "32k", "999k", "abck"] {
         let err = Config::from_lookup(|k| match k {
@@ -446,7 +463,7 @@ async fn catalog_sync_and_selector_prioritize_playable_sources_over_unmatched_sp
         1024 * 1024,
     );
 
-    let config = Config {
+    let mut config = Config {
         bind_addr: "127.0.0.1:0".to_owned(),
         database_url: "sqlite::memory:".to_owned(),
         admin_token: "tok".to_owned(),
@@ -461,9 +478,15 @@ async fn catalog_sync_and_selector_prioritize_playable_sources_over_unmatched_sp
         lastfm_api_key: None,
         acoustid_api_key: None,
         jamendo_client_id: None,
+        audius_trending_enabled: false,
         audius_genres: vec!["Hip-Hop/Rap".to_owned()],
     };
 
+    let disabled_stats = sync_catalog_once(&pool, &config, &audius, None).await;
+    assert_eq!(disabled_stats.local_indexed, 1);
+    assert_eq!(disabled_stats.audius_seeded, 0);
+
+    config.audius_trending_enabled = true;
     let stats = sync_catalog_once(&pool, &config, &audius, None).await;
     assert_eq!(stats.local_indexed, 1);
     assert_eq!(stats.audius_seeded, 1);

@@ -27,6 +27,7 @@ pub struct Config {
     pub lastfm_api_key: Option<String>,
     pub acoustid_api_key: Option<String>,
     pub jamendo_client_id: Option<String>,
+    pub audius_trending_enabled: bool,
     pub audius_genres: Vec<String>,
 }
 
@@ -59,6 +60,7 @@ impl fmt::Debug for Config {
                 "jamendo_client_id",
                 &self.jamendo_client_id.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("audius_trending_enabled", &self.audius_trending_enabled)
             .field("audius_genres", &self.audius_genres)
             .finish()
     }
@@ -112,6 +114,12 @@ impl Config {
             Some(raw) => normalize_hls_bitrate(&raw)?,
         };
 
+        let audius_trending_enabled = match optional_non_empty(&lookup, "AUDIUS_TRENDING_ENABLED")
+        {
+            None => false,
+            Some(raw) => parse_bool_var("AUDIUS_TRENDING_ENABLED", &raw)?,
+        };
+
         let audius_genres = match optional_non_empty(&lookup, "AUDIUS_GENRES") {
             None => DEFAULT_AUDIUS_GENRES
                 .iter()
@@ -145,8 +153,21 @@ impl Config {
             lastfm_api_key: optional_non_empty(&lookup, "LASTFM_API_KEY"),
             acoustid_api_key: optional_non_empty(&lookup, "ACOUSTID_API_KEY"),
             jamendo_client_id: optional_non_empty(&lookup, "JAMENDO_CLIENT_ID"),
+            audius_trending_enabled,
             audius_genres,
         })
+    }
+}
+
+fn parse_bool_var(var: &'static str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::InvalidValue {
+            var,
+            value: raw.to_owned(),
+            reason: "must be a boolean (true/false/1/0)".to_owned(),
+        }),
     }
 }
 

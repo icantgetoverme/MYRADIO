@@ -25,6 +25,7 @@ fn test_config(client_id: Option<&str>, client_secret: Option<&str>) -> Config {
         lastfm_api_key: None,
         acoustid_api_key: None,
         jamendo_client_id: None,
+        audius_trending_enabled: false,
         audius_genres: Vec::new(),
     }
 }

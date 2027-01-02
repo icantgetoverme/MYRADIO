@@ -101,11 +101,11 @@ chmod 600 .env
 
 > **Sécurité :** ne commitez **jamais** votre fichier `.env` ni aucun jeton ou clé API dans Git.
 
-Éditez `.env` (`nano .env`) pour renseigner au minimum `ADMIN_TOKEN` (générable avec `openssl rand -hex 32`). Rappel des 15 variables prises en charge :
+Éditez `.env` (`nano .env`) pour renseigner au minimum `ADMIN_TOKEN` (générable avec `openssl rand -hex 32`). Rappel des 16 variables prises en charge :
 
 | Variable | Obligatoire | Défaut / Description |
 | --- | --- | --- |
-| `ADMIN_TOKEN` | **Oui** | Jeton Bearer protégeant `/admin/import-history` et `/admin/spotify/login` |
+| `ADMIN_TOKEN` | **Oui** | Jeton Bearer protégeant `/admin/import-history`, `/admin/missing-tracks` et `/admin/spotify/login` |
 | `BIND_ADDR` | Non | `0.0.0.0:8080` |
 | `DATABASE_URL` | Non | `sqlite://data/radio.db?mode=rwc` |
 | `LOCAL_MUSIC_DIR` | Non | `./music` (monté sur `/app/music` en lecture seule, auto-indexé) |
@@ -113,7 +113,8 @@ chmod 600 .env
 | `HLS_BITRATE` | Non | `320k` (débit AAC du flux HLS, de `64k` à `512k`) |
 | `CACHE_DIR` | Non | `./cache` (monté sur `/app/cache`) |
 | `CACHE_MAX_MB` | Non | `512` |
-| `AUDIUS_GENRES` | Non | `Hip-Hop/Rap,Electronic,Lo-Fi` (genres trending Audius auto-indexés) |
+| `AUDIUS_TRENDING_ENABLED` | Non | `false` (mettre `true` pour auto-seeder le top mensuel Audius) |
+| `AUDIUS_GENRES` | Non | `Hip-Hop/Rap,Electronic,Lo-Fi` (genres trending Audius si activé) |
 | `JAMENDO_CLIENT_ID` | Non | Client ID Jamendo gratuit (catalogue Creative Commons FLAC / MP3 VBR) |
 | `SPOTIFY_CLIENT_ID` | Non | Client ID Spotify pour le suivi `recently-played` |
 | `SPOTIFY_CLIENT_SECRET` | Non | Client Secret Spotify |

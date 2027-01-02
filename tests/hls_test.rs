@@ -69,6 +69,7 @@ fn test_config(hls_dir: &Path, music_dir: &Path, cache_dir: &Path) -> Config {
         lastfm_api_key: None,
         acoustid_api_key: None,
         jamendo_client_id: None,
+        audius_trending_enabled: false,
         audius_genres: Vec::new(),
     }
 }
