@@ -8,6 +8,8 @@ const DEFAULT_LOCAL_MUSIC_DIR: &str = "./music";
 const DEFAULT_HLS_DIR: &str = "./hls";
 const DEFAULT_CACHE_DIR: &str = "./cache";
 const DEFAULT_CACHE_MAX_MB: u64 = 512;
+const DEFAULT_HLS_BITRATE: &str = "320k";
+const DEFAULT_AUDIUS_GENRES: &[&str] = &["Hip-Hop/Rap", "Electronic", "Lo-Fi"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -16,6 +18,7 @@ pub struct Config {
     pub admin_token: String,
     pub local_music_dir: String,
     pub hls_dir: String,
+    pub hls_bitrate: String,
     pub cache_dir: String,
     pub cache_max_mb: u64,
     pub spotify_client_id: Option<String>,
@@ -23,6 +26,8 @@ pub struct Config {
     pub spotify_redirect_uri: Option<String>,
     pub lastfm_api_key: Option<String>,
     pub acoustid_api_key: Option<String>,
+    pub jamendo_client_id: Option<String>,
+    pub audius_genres: Vec<String>,
 }
 
 impl fmt::Debug for Config {
@@ -33,6 +38,7 @@ impl fmt::Debug for Config {
             .field("admin_token", &"[REDACTED]")
             .field("local_music_dir", &self.local_music_dir)
             .field("hls_dir", &self.hls_dir)
+            .field("hls_bitrate", &self.hls_bitrate)
             .field("cache_dir", &self.cache_dir)
             .field("cache_max_mb", &self.cache_max_mb)
             .field("spotify_client_id", &self.spotify_client_id)
@@ -49,6 +55,11 @@ impl fmt::Debug for Config {
                 "acoustid_api_key",
                 &self.acoustid_api_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "jamendo_client_id",
+                &self.jamendo_client_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("audius_genres", &self.audius_genres)
             .finish()
     }
 }
@@ -96,6 +107,24 @@ impl Config {
             })?,
         };
 
+        let hls_bitrate = match optional_non_empty(&lookup, "HLS_BITRATE") {
+            None => DEFAULT_HLS_BITRATE.to_owned(),
+            Some(raw) => normalize_hls_bitrate(&raw)?,
+        };
+
+        let audius_genres = match optional_non_empty(&lookup, "AUDIUS_GENRES") {
+            None => DEFAULT_AUDIUS_GENRES
+                .iter()
+                .map(|g| (*g).to_owned())
+                .collect(),
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        };
+
         Ok(Self {
             bind_addr: optional_non_empty(&lookup, "BIND_ADDR")
                 .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_owned()),
@@ -106,6 +135,7 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_LOCAL_MUSIC_DIR.to_owned()),
             hls_dir: optional_non_empty(&lookup, "HLS_DIR")
                 .unwrap_or_else(|| DEFAULT_HLS_DIR.to_owned()),
+            hls_bitrate,
             cache_dir: optional_non_empty(&lookup, "CACHE_DIR")
                 .unwrap_or_else(|| DEFAULT_CACHE_DIR.to_owned()),
             cache_max_mb,
@@ -114,8 +144,32 @@ impl Config {
             spotify_redirect_uri: optional_non_empty(&lookup, "SPOTIFY_REDIRECT_URI"),
             lastfm_api_key: optional_non_empty(&lookup, "LASTFM_API_KEY"),
             acoustid_api_key: optional_non_empty(&lookup, "ACOUSTID_API_KEY"),
+            jamendo_client_id: optional_non_empty(&lookup, "JAMENDO_CLIENT_ID"),
+            audius_genres,
         })
     }
+}
+
+fn normalize_hls_bitrate(raw: &str) -> Result<String, ConfigError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let num_str = lower.strip_suffix('k').ok_or_else(|| ConfigError::InvalidValue {
+        var: "HLS_BITRATE",
+        value: raw.to_owned(),
+        reason: "must be in <kbps>k format (e.g. 320k)".to_owned(),
+    })?;
+    let kbps = num_str.parse::<u32>().map_err(|err| ConfigError::InvalidValue {
+        var: "HLS_BITRATE",
+        value: raw.to_owned(),
+        reason: err.to_string(),
+    })?;
+    if !(64..=512).contains(&kbps) {
+        return Err(ConfigError::InvalidValue {
+            var: "HLS_BITRATE",
+            value: raw.to_owned(),
+            reason: "must be between 64k and 512k".to_owned(),
+        });
+    }
+    Ok(format!("{kbps}k"))
 }
 
 fn optional_non_empty<F>(lookup: &F, key: &str) -> Option<String>

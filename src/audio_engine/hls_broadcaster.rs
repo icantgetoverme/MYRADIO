@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::audio_sources::audius::AudiusSource;
 use crate::audio_sources::identity;
+use crate::audio_sources::jamendo::JamendoSource;
 use crate::audio_sources::local::LocalLibrarySource;
 use crate::audio_sources::{AudioSource, ResolvedAudio};
 use crate::config::Config;
@@ -29,7 +30,7 @@ pub const LOOKAHEAD_TARGET: usize = 3;
 pub const DEFAULT_MAX_HLS_SEGMENTS: usize = 15;
 const HLS_SEGMENT_SECS: &str = "3";
 const HLS_PLAYLIST_SIZE: &str = "10";
-const HLS_BITRATE: &str = "128k";
+const DEFAULT_HLS_BITRATE: &str = "320k";
 const PCM_CHUNK_FRAMES: usize = 4_096;
 const PRUNE_EVERY_BYTES: usize = (SAMPLE_RATE as usize) * CHANNELS * std::mem::size_of::<f32>();
 const EVENT_CHANNEL_CAPACITY: usize = 32;
@@ -93,6 +94,7 @@ pub struct BroadcasterOptions {
     pub max_segments: usize,
     pub retry_backoff: Duration,
     pub ffmpeg_bin: String,
+    pub hls_bitrate: String,
     pub lastfm_base_url: Option<String>,
     pub listenbrainz_base_url: Option<String>,
 }
@@ -104,6 +106,7 @@ impl Default for BroadcasterOptions {
             max_segments: DEFAULT_MAX_HLS_SEGMENTS,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
             ffmpeg_bin: "ffmpeg".to_owned(),
+            hls_bitrate: DEFAULT_HLS_BITRATE.to_owned(),
             lastfm_base_url: None,
             listenbrainz_base_url: None,
         }
@@ -212,7 +215,7 @@ struct FfmpegSession {
 }
 
 impl FfmpegSession {
-    fn spawn(ffmpeg_bin: &str, hls_dir: &Path) -> Result<Self, EngineError> {
+    fn spawn(ffmpeg_bin: &str, hls_dir: &Path, hls_bitrate: &str) -> Result<Self, EngineError> {
         std::fs::create_dir_all(hls_dir)?;
         let start_number = next_segment_number(hls_dir);
         let segment_pattern = hls_dir.join("seg_%06d.ts").to_string_lossy().into_owned();
@@ -235,7 +238,7 @@ impl FfmpegSession {
             "-c:a",
             "aac",
             "-b:a",
-            HLS_BITRATE,
+            hls_bitrate,
             "-ar",
             &SAMPLE_RATE.to_string(),
             "-ac",
@@ -364,12 +367,22 @@ impl FfmpegSession {
     }
 }
 
-/// Returns the default ordered audio source stack (`LocalLibrarySource`, then `AudiusSource`).
+/// Returns the default ordered audio source stack (`LocalLibrarySource`, `AudiusSource`, and
+/// optionally `JamendoSource` when `JAMENDO_CLIENT_ID` is configured).
 pub fn default_sources(config: &Config) -> Vec<Arc<dyn AudioSource>> {
     let local = Arc::new(LocalLibrarySource::new(PathBuf::from(&config.local_music_dir)));
     let max_bytes = config.cache_max_mb.saturating_mul(1024 * 1024);
     let audius = Arc::new(AudiusSource::new(PathBuf::from(&config.cache_dir), max_bytes));
-    vec![local, audius]
+    let mut sources: Vec<Arc<dyn AudioSource>> = vec![local, audius];
+    if let Some(client_id) = config.jamendo_client_id.clone() {
+        let jamendo = Arc::new(JamendoSource::new(
+            client_id,
+            PathBuf::from(&config.cache_dir),
+            max_bytes,
+        ));
+        sources.push(jamendo);
+    }
+    sources
 }
 
 /// Spawns the continuous HLS broadcaster task using production defaults.
@@ -378,7 +391,11 @@ pub fn spawn_broadcaster(
     config: Config,
     sources: Vec<Arc<dyn AudioSource>>,
 ) -> BroadcasterHandle {
-    spawn_broadcaster_with_options(pool, config, sources, BroadcasterOptions::default())
+    let options = BroadcasterOptions {
+        hls_bitrate: config.hls_bitrate.clone(),
+        ..BroadcasterOptions::default()
+    };
+    spawn_broadcaster_with_options(pool, config, sources, options)
 }
 
 /// Spawns the continuous HLS broadcaster task with configurable pacing, pruning, and endpoints.
@@ -429,7 +446,7 @@ pub async fn stream_pcm_to_hls(
 
     let (open_tx, _open_rx) = watch::channel(None);
 
-    let mut session = FfmpegSession::spawn("ffmpeg", hls_dir)?;
+    let mut session = FfmpegSession::spawn("ffmpeg", hls_dir, DEFAULT_HLS_BITRATE)?;
     if let Err(err) = session
         .write_samples(pcm, false, hls_dir, max_segments, &open_tx)
         .await
@@ -609,7 +626,7 @@ async fn run_broadcaster_loop(
         }
 
         if ffmpeg.is_none() {
-            match FfmpegSession::spawn(&options.ffmpeg_bin, &hls_dir) {
+            match FfmpegSession::spawn(&options.ffmpeg_bin, &hls_dir, &options.hls_bitrate) {
                 Ok(session) => {
                     info!(hls_dir = %hls_dir.display(), "spawned ffmpeg HLS encoder");
                     ffmpeg = Some(session);
@@ -1809,6 +1826,7 @@ mod tests {
             admin_token: "test".to_owned(),
             local_music_dir: dir.to_string_lossy().into_owned(),
             hls_dir: dir.join("hls").to_string_lossy().into_owned(),
+            hls_bitrate: "320k".to_owned(),
             cache_dir: dir.join("cache").to_string_lossy().into_owned(),
             cache_max_mb: 16,
             spotify_client_id: None,
@@ -1816,6 +1834,8 @@ mod tests {
             spotify_redirect_uri: None,
             lastfm_api_key: None,
             acoustid_api_key: None,
+            jamendo_client_id: None,
+            audius_genres: Vec::new(),
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(PREFETCH_CMD_CAPACITY);

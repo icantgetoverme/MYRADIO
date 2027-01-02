@@ -1,5 +1,7 @@
 pub mod audius;
+pub mod catalog;
 pub mod identity;
+pub mod jamendo;
 pub mod local;
 
 use std::path::PathBuf;

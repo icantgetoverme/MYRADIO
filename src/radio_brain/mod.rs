@@ -38,6 +38,8 @@ pub struct CandidateTrack {
     pub spotify_url: Option<String>,
     pub cover_url: Option<String>,
     pub isrc: Option<String>,
+    pub source_kind: Option<String>,
+    pub source_ref: Option<String>,
     pub mood_label: String,
     pub is_discovery: bool,
 }

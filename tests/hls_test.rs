@@ -60,6 +60,7 @@ fn test_config(hls_dir: &Path, music_dir: &Path, cache_dir: &Path) -> Config {
         admin_token: "test-token".to_owned(),
         local_music_dir: music_dir.to_string_lossy().into_owned(),
         hls_dir: hls_dir.to_string_lossy().into_owned(),
+        hls_bitrate: "320k".to_owned(),
         cache_dir: cache_dir.to_string_lossy().into_owned(),
         cache_max_mb: 16,
         spotify_client_id: None,
@@ -67,6 +68,8 @@ fn test_config(hls_dir: &Path, music_dir: &Path, cache_dir: &Path) -> Config {
         spotify_redirect_uri: None,
         lastfm_api_key: None,
         acoustid_api_key: None,
+        jamendo_client_id: None,
+        audius_genres: Vec::new(),
     }
 }
 
@@ -163,6 +166,9 @@ fn fast_test_options() -> BroadcasterOptions {
         pace_realtime: false,
         max_segments: 15,
         retry_backoff: Duration::from_millis(40),
+        // Use 128k in synthetic sine-wave tests so software AAC encode time does not skew
+        // tight backoff-duration assertions; production default stays 320k.
+        hls_bitrate: "128k".to_owned(),
         ..BroadcasterOptions::default()
     }
 }

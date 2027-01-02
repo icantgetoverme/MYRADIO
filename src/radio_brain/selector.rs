@@ -19,6 +19,8 @@ struct TrackRow {
     spotify_url: Option<String>,
     cover_url: Option<String>,
     isrc: Option<String>,
+    source_kind: Option<String>,
+    source_ref: Option<String>,
     key_camelot: Option<String>,
 }
 
@@ -68,7 +70,8 @@ pub async fn select_next_track_with_exclusions(
     let profile = build_hourly_profile(pool, hour).await?;
 
     let all_tracks: Vec<TrackRow> = sqlx::query_as(
-        "SELECT t.track_key, t.title, t.artist, t.spotify_url, t.cover_url, t.isrc, a.key_camelot \
+        "SELECT t.track_key, t.title, t.artist, t.spotify_url, t.cover_url, t.isrc, \
+         t.source_kind, t.source_ref, a.key_camelot \
          FROM tracks t \
          LEFT JOIN audio_analysis a ON a.track_key = t.track_key",
     )
@@ -117,6 +120,8 @@ pub async fn select_next_track_with_exclusions(
         spotify_url: picked.spotify_url.clone(),
         cover_url: picked.cover_url.clone(),
         isrc: picked.isrc.clone(),
+        source_kind: picked.source_kind.clone(),
+        source_ref: picked.source_ref.clone(),
         mood_label: profile.label,
         is_discovery: false,
     })
@@ -220,6 +225,8 @@ fn pick_discovery_candidate(
                     spotify_url: matched.spotify_url.clone(),
                     cover_url: matched.cover_url.clone(),
                     isrc: matched.isrc.clone(),
+                    source_kind: matched.source_kind.clone(),
+                    source_ref: matched.source_ref.clone(),
                     mood_label: mood_label.to_owned(),
                     is_discovery: true,
                 });
@@ -243,6 +250,8 @@ fn pick_discovery_candidate(
                 spotify_url: matched.spotify_url.clone(),
                 cover_url: matched.cover_url.clone(),
                 isrc: matched.isrc.clone(),
+                source_kind: matched.source_kind.clone(),
+                source_ref: matched.source_ref.clone(),
                 mood_label: mood_label.to_owned(),
                 is_discovery: true,
             });
@@ -261,12 +270,25 @@ fn pick_discovery_candidate(
             spotify_url: None,
             cover_url: None,
             isrc: None,
+            source_kind: None,
+            source_ref: None,
             mood_label: mood_label.to_owned(),
             is_discovery: true,
         });
     }
 
     None
+}
+
+fn has_resolved_source(track: &TrackRow) -> bool {
+    track
+        .source_kind
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && track
+            .source_ref
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn pick_favorite_track<'a>(
@@ -296,8 +318,18 @@ fn pick_favorite_track<'a>(
         track_score + artist_score * ARTIST_SCORE_WEIGHT + camelot
     };
 
-    let eligible: Vec<&TrackRow> = tracks
+    // Prefer tracks with a known resolved source_kind/source_ref when any exist,
+    // so playback never stalls trying unmatched metadata-only rows.
+    let playable: Vec<&TrackRow> = tracks.iter().filter(|t| has_resolved_source(t)).collect();
+    let pool: Vec<&TrackRow> = if playable.is_empty() {
+        tracks.iter().collect()
+    } else {
+        playable
+    };
+
+    let eligible: Vec<&TrackRow> = pool
         .iter()
+        .copied()
         .filter(|t| {
             !recent_set.contains(t.track_key.as_str())
                 && last_track_id != Some(t.track_key.as_str())
@@ -313,14 +345,13 @@ fn pick_favorite_track<'a>(
     }
 
     // Fallback when catalog is exhausted by recent-25 / last-track filters:
-    // choose the oldest most-recent play among all tracks so we rotate gracefully.
+    // choose the oldest most-recent play among pooled tracks so we rotate gracefully.
     let mut most_recent_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, key) in recent_keys.iter().enumerate() {
         most_recent_pos.entry(key.as_str()).or_insert(idx);
     }
 
-    tracks
-        .iter()
+    pool.into_iter()
         .max_by(|a, b| {
             let a_not_last = last_track_id != Some(a.track_key.as_str());
             let b_not_last = last_track_id != Some(b.track_key.as_str());

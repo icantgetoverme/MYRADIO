@@ -16,6 +16,7 @@ fn test_config(client_id: Option<&str>, client_secret: Option<&str>) -> Config {
         admin_token: "test-admin".to_owned(),
         local_music_dir: "./music".to_owned(),
         hls_dir: "./hls".to_owned(),
+        hls_bitrate: "320k".to_owned(),
         cache_dir: "./cache".to_owned(),
         cache_max_mb: 64,
         spotify_client_id: client_id.map(str::to_owned),
@@ -23,6 +24,8 @@ fn test_config(client_id: Option<&str>, client_secret: Option<&str>) -> Config {
         spotify_redirect_uri: None,
         lastfm_api_key: None,
         acoustid_api_key: None,
+        jamendo_client_id: None,
+        audius_genres: Vec::new(),
     }
 }
 

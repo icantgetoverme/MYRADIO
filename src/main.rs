@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use spotify_radio::audio_engine;
+use spotify_radio::audio_sources::catalog;
 use spotify_radio::config::Config;
 use spotify_radio::db;
 use spotify_radio::spotify_sync::poller;
@@ -17,6 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = db::init_pool(&config.database_url).await?;
 
     poller::spawn_poller(pool.clone(), config.clone());
+    catalog::spawn_catalog_feeder(pool.clone(), config.clone());
 
     let sources = audio_engine::default_sources(&config);
     let broadcaster = audio_engine::spawn_broadcaster(pool.clone(), config.clone(), sources);

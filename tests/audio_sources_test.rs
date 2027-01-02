@@ -55,6 +55,8 @@ fn candidate(title: &str, artist: &str, isrc: Option<&str>) -> CandidateTrack {
         spotify_url: None,
         cover_url: None,
         isrc: isrc.map(str::to_owned),
+        source_kind: None,
+        source_ref: None,
         mood_label: "Night Drive".to_owned(),
         is_discovery: false,
     }

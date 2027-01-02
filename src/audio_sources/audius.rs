@@ -12,6 +12,7 @@ use tracing::{debug, warn};
 
 use crate::radio_brain::CandidateTrack;
 
+use super::catalog::SeedTrack;
 use super::{normalize_isrc, normalize_text, AudioSource, ResolvedAudio, SourceError};
 
 const DEFAULT_AUDIUS_BASE_URL: &str = "https://api.audius.co";
@@ -20,19 +21,21 @@ const REQUEST_TIMEOUT_SECS: u64 = 15;
 const MAX_TRACK_ID_LEN: usize = 128;
 const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const MIN_SEED_DURATION_SECS: u64 = 30;
+const MAX_SEED_DURATION_SECS: u64 = 15 * 60;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-struct PartFileGuard {
+pub(crate) struct PartFileGuard {
     path: Option<PathBuf>,
 }
 
 impl PartFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.path = None;
     }
 }
@@ -68,6 +71,7 @@ struct AudiusTrack {
     permalink: Option<String>,
     artwork: Option<AudiusArtwork>,
     isrc: Option<String>,
+    duration: Option<u64>,
     #[serde(default = "default_streamable")]
     is_streamable: bool,
 }
@@ -125,11 +129,152 @@ impl AudiusSource {
             max_bytes,
         }
     }
+    /// Fetches weekly trending streamable Audius tracks (filtered to 30s..=15m for DJ engine safety).
+    pub async fn fetch_trending_tracks(&self, genre: Option<&str>, limit: usize) -> Vec<SeedTrack> {
+        let url = format!("{}/v1/tracks/trending", self.base_url);
+        let mut req = self
+            .client
+            .get(&url)
+            .query(&[("time", "week"), ("app_name", self.app_name.as_str())]);
+        if let Some(g) = genre.map(str::trim).filter(|g| !g.is_empty()) {
+            req = req.query(&[("genre", g)]);
+        }
+
+        let response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(error = %err, genre = ?genre, "Audius trending request failed");
+                return Vec::new();
+            }
+        };
+
+        if !response.status().is_success() {
+            warn!(
+                status = %response.status(),
+                genre = ?genre,
+                "Audius trending returned non-success status"
+            );
+            return Vec::new();
+        }
+
+        let payload: AudiusSearchResponse = match response.json().await {
+            Ok(payload) => payload,
+            Err(err) => {
+                warn!(error = %err, genre = ?genre, "failed to decode Audius trending response");
+                return Vec::new();
+            }
+        };
+
+        payload
+            .data
+            .into_iter()
+            .filter(|track| track.is_streamable)
+            .filter(|track| {
+                track
+                    .duration
+                    .is_none_or(|d| (MIN_SEED_DURATION_SECS..=MAX_SEED_DURATION_SECS).contains(&d))
+            })
+            .filter_map(|track| {
+                let safe_id = sanitize_track_id(&track.id).ok()?;
+                let title = track.title.trim().to_owned();
+                let artist = track.user.name.trim().to_owned();
+                if title.is_empty() || artist.is_empty() {
+                    return None;
+                }
+                let cover_url = track
+                    .artwork
+                    .and_then(|art| art.medium.or(art.large).or(art.small));
+                Some(SeedTrack {
+                    track_key: format!("audius:{safe_id}"),
+                    title,
+                    artist,
+                    album: None,
+                    duration_ms: track.duration.map(|d| (d as i64).saturating_mul(1000)),
+                    isrc: track.isrc,
+                    cover_url,
+                    source_kind: "audius".to_owned(),
+                    source_ref: safe_id,
+                })
+            })
+            .take(limit)
+            .collect()
+    }
+
+    async fn stream_id_to_cache(&self, safe_id: &str) -> Result<Option<PathBuf>, SourceError> {
+        let cache_path = self.cache_dir.join(format!("audius-{safe_id}.mp3"));
+
+        if let Ok(meta) = tokio::fs::metadata(&cache_path).await {
+            if meta.is_file() && meta.len() > 0 {
+                touch_mtime(&cache_path);
+                return Ok(Some(cache_path));
+            }
+        }
+
+        let stream_url = format!("{}/v1/tracks/{safe_id}/stream", self.base_url);
+        let mut stream_resp = match self
+            .client
+            .get(&stream_url)
+            .query(&[("app_name", self.app_name.as_str())])
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(track_id = %safe_id, error = %err, "Audius stream request failed");
+                return Ok(None);
+            }
+        };
+
+        if !stream_resp.status().is_success() {
+            warn!(
+                track_id = %safe_id,
+                status = %stream_resp.status(),
+                "Audius stream returned non-success status"
+            );
+            return Ok(None);
+        }
+
+        tokio::fs::create_dir_all(&self.cache_dir).await?;
+        let part_path = temp_part_path(&self.cache_dir, safe_id);
+        let mut part_guard = PartFileGuard::new(part_path.clone());
+        let max_file_bytes = self.max_bytes.min(DEFAULT_MAX_DOWNLOAD_BYTES);
+
+        let write_result = stream_to_part_file(&mut stream_resp, &part_path, max_file_bytes).await;
+        match write_result {
+            Ok(bytes_written) if bytes_written > 0 => {}
+            Ok(_) => {
+                warn!(track_id = %safe_id, "Audius stream returned empty body");
+                return Ok(None);
+            }
+            Err(err) => {
+                warn!(track_id = %safe_id, error = %err, "failed while streaming Audius audio");
+                return Ok(None);
+            }
+        }
+
+        tokio::fs::rename(&part_path, &cache_path).await?;
+        part_guard.disarm();
+
+        let cache_dir = self.cache_dir.clone();
+        let max_bytes = self.max_bytes;
+        let protected = cache_path.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            evict_cache_lru_except(&cache_dir, max_bytes, Some(&protected))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+        {
+            warn!(error = %err, "failed to evict Audius cache");
+        }
+
+        Ok(Some(cache_path))
+    }
 }
 
 #[async_trait]
 impl AudioSource for AudiusSource {
-    /// Searches Audius for a matching track and streams it to the LRU-bounded cache.
+    /// Resolves an Audius track (directly via `source_ref` / `audius:` key, or by search) and
+    /// streams it to the LRU-bounded cache.
     ///
     /// Setting `max_bytes == 0` disables caching/downloads and returns `Ok(None)`. Each download
     /// is capped at `max_bytes.min(64 MiB)` and streamed into an RAII-guarded `.part` temp file.
@@ -140,6 +285,30 @@ impl AudioSource for AudiusSource {
         if self.max_bytes == 0 {
             debug!("Audius cache disabled (max_bytes == 0)");
             return Ok(None);
+        }
+
+        let direct_id = if candidate.source_kind.as_deref() == Some("audius") {
+            candidate.source_ref.as_deref()
+        } else {
+            candidate.track_key.strip_prefix("audius:")
+        };
+
+        if let Some(raw_id) = direct_id {
+            let safe_id = sanitize_track_id(raw_id)?;
+            let Some(cache_path) = self.stream_id_to_cache(&safe_id).await? else {
+                return Ok(None);
+            };
+            return Ok(Some(ResolvedAudio {
+                path: cache_path,
+                title: candidate.title.clone(),
+                artist: candidate.artist.clone(),
+                source_kind: "audius".to_owned(),
+                source_ref: safe_id.clone(),
+                isrc: candidate.isrc.clone(),
+                spotify_url: candidate.spotify_url.clone(),
+                cover_url: candidate.cover_url.clone(),
+                external_url: Some(format!("https://audius.co/tracks/{safe_id}")),
+            }));
         }
 
         let query = format!("{} {}", candidate.artist.trim(), candidate.title.trim());
@@ -177,71 +346,9 @@ impl AudioSource for AudiusSource {
         };
 
         let safe_id = sanitize_track_id(&hit.id)?;
-        let cache_path = self.cache_dir.join(format!("audius-{safe_id}.mp3"));
-
-        if let Ok(meta) = tokio::fs::metadata(&cache_path).await {
-            if meta.is_file() && meta.len() > 0 {
-                touch_mtime(&cache_path);
-                return Ok(Some(build_resolved_audio(cache_path, safe_id, hit, candidate)));
-            }
-        }
-
-        let stream_url = format!("{}/v1/tracks/{safe_id}/stream", self.base_url);
-        let mut stream_resp = match self
-            .client
-            .get(&stream_url)
-            .query(&[("app_name", self.app_name.as_str())])
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                warn!(track_id = %safe_id, error = %err, "Audius stream request failed");
-                return Ok(None);
-            }
-        };
-
-        if !stream_resp.status().is_success() {
-            warn!(
-                track_id = %safe_id,
-                status = %stream_resp.status(),
-                "Audius stream returned non-success status"
-            );
+        let Some(cache_path) = self.stream_id_to_cache(&safe_id).await? else {
             return Ok(None);
-        }
-
-        tokio::fs::create_dir_all(&self.cache_dir).await?;
-        let part_path = temp_part_path(&self.cache_dir, &safe_id);
-        let mut part_guard = PartFileGuard::new(part_path.clone());
-        let max_file_bytes = self.max_bytes.min(DEFAULT_MAX_DOWNLOAD_BYTES);
-
-        let write_result = stream_to_part_file(&mut stream_resp, &part_path, max_file_bytes).await;
-        match write_result {
-            Ok(bytes_written) if bytes_written > 0 => {}
-            Ok(_) => {
-                warn!(track_id = %safe_id, "Audius stream returned empty body");
-                return Ok(None);
-            }
-            Err(err) => {
-                warn!(track_id = %safe_id, error = %err, "failed while streaming Audius audio");
-                return Ok(None);
-            }
-        }
-
-        tokio::fs::rename(&part_path, &cache_path).await?;
-        part_guard.disarm();
-
-        let cache_dir = self.cache_dir.clone();
-        let max_bytes = self.max_bytes;
-        let protected = cache_path.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || {
-            evict_cache_lru_except(&cache_dir, max_bytes, Some(&protected))
-        })
-        .await
-        .map_err(std::io::Error::other)?
-        {
-            warn!(error = %err, "failed to evict Audius cache");
-        }
+        };
 
         Ok(Some(build_resolved_audio(cache_path, safe_id, hit, candidate)))
     }
@@ -256,7 +363,7 @@ pub fn evict_cache_lru(cache_dir: &Path, max_bytes: u64) -> std::io::Result<u64>
     evict_cache_lru_except(cache_dir, max_bytes, None)
 }
 
-fn evict_cache_lru_except(
+pub(crate) fn evict_cache_lru_except(
     cache_dir: &Path,
     max_bytes: u64,
     protected: Option<&Path>,
@@ -438,7 +545,7 @@ fn temp_part_path(cache_dir: &Path, safe_id: &str) -> PathBuf {
     ))
 }
 
-async fn stream_to_part_file(
+pub(crate) async fn stream_to_part_file(
     response: &mut reqwest::Response,
     part_path: &Path,
     max_file_bytes: u64,
@@ -477,7 +584,7 @@ async fn stream_to_part_file(
     Ok(written)
 }
 
-fn touch_mtime(path: &Path) {
+pub(crate) fn touch_mtime(path: &Path) {
     match OpenOptions::new().write(true).open(path) {
         Ok(file) => {
             if let Err(err) = file.set_modified(SystemTime::now()) {

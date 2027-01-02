@@ -62,6 +62,7 @@ fn test_config(hls_dir: &Path, with_spotify: bool) -> Config {
         admin_token: ADMIN_TOKEN.to_owned(),
         local_music_dir: hls_dir.join("music").to_string_lossy().into_owned(),
         hls_dir: hls_dir.to_string_lossy().into_owned(),
+        hls_bitrate: "320k".to_owned(),
         cache_dir: hls_dir.join("cache").to_string_lossy().into_owned(),
         cache_max_mb: 64,
         spotify_client_id: with_spotify.then(|| CLIENT_ID.to_owned()),
@@ -69,6 +70,8 @@ fn test_config(hls_dir: &Path, with_spotify: bool) -> Config {
         spotify_redirect_uri: with_spotify.then(|| REDIRECT_URI.to_owned()),
         lastfm_api_key: Some("secret-lastfm-key-99".to_owned()),
         acoustid_api_key: Some("secret-acoustid-key-88".to_owned()),
+        jamendo_client_id: None,
+        audius_genres: Vec::new(),
     }
 }
 

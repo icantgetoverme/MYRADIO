@@ -10,9 +10,10 @@ use tracing::{debug, warn};
 
 use crate::radio_brain::CandidateTrack;
 
+use super::catalog::SeedTrack;
 use super::{normalize_isrc, normalize_text, AudioSource, ResolvedAudio, SourceError};
 
-const SUPPORTED_EXTENSIONS: &[&str] = &["flac", "mp3", "ogg", "m4a"];
+const SUPPORTED_EXTENSIONS: &[&str] = &["flac", "mp3", "ogg", "m4a", "wav"];
 
 #[derive(Debug, Clone)]
 pub struct LocalLibrarySource {
@@ -41,6 +42,49 @@ impl LocalLibrarySource {
     }
 }
 
+/// Scans `dir` recursively for supported audio files and returns catalog seed entries.
+pub fn scan_local_library(dir: &Path) -> Vec<SeedTrack> {
+    if !dir.exists() || !dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut files = Vec::new();
+    collect_audio_files(dir, &mut files);
+    files.sort();
+
+    let mut out = Vec::new();
+    for path in files {
+        let Some(scanned) = read_audio_metadata(&path) else {
+            continue;
+        };
+        let source_ref = scanned.path.to_string_lossy().into_owned();
+        let track_key = format!("local:{:016x}", fnv1a_64(source_ref.as_bytes()));
+        let title = if scanned.title.trim().is_empty() {
+            "Unknown Title".to_owned()
+        } else {
+            scanned.title
+        };
+        let artist = scanned
+            .artist
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| "Unknown Artist".to_owned());
+
+        out.push(SeedTrack {
+            track_key,
+            title,
+            artist,
+            album: None,
+            duration_ms: None,
+            isrc: scanned.isrc,
+            cover_url: None,
+            source_kind: "local".to_owned(),
+            source_ref,
+        });
+    }
+
+    out
+}
+
 #[async_trait]
 impl AudioSource for LocalLibrarySource {
     async fn find(&self, candidate: &CandidateTrack) -> Result<Option<ResolvedAudio>, SourceError> {
@@ -59,6 +103,14 @@ fn find_in_directory(
     if !dir.exists() || !dir.is_dir() {
         debug!(dir = %dir.display(), "local music directory missing or not a directory");
         return Ok(None);
+    }
+
+    if candidate.source_kind.as_deref() == Some("local") {
+        if let Some(source_ref) = candidate.source_ref.as_deref() {
+            if let Some(direct) = resolve_direct_local_path(dir, source_ref, candidate) {
+                return Ok(Some(direct));
+            }
+        }
     }
 
     let mut files = Vec::new();
@@ -295,4 +347,42 @@ fn match_rank(
         }
         _ => 1,
     }
+}
+
+fn resolve_direct_local_path(
+    dir: &Path,
+    source_ref: &str,
+    candidate: &CandidateTrack,
+) -> Option<ResolvedAudio> {
+    let base = fs::canonicalize(dir).ok()?;
+    let target = fs::canonicalize(Path::new(source_ref)).ok()?;
+    if !target.starts_with(&base) || !target.is_file() || !is_supported_audio_ext(&target) {
+        return None;
+    }
+
+    let scanned = read_audio_metadata(&target)?;
+    Some(ResolvedAudio {
+        source_ref: target.to_string_lossy().into_owned(),
+        path: target,
+        title: if scanned.title.is_empty() {
+            candidate.title.clone()
+        } else {
+            scanned.title
+        },
+        artist: scanned.artist.unwrap_or_else(|| candidate.artist.clone()),
+        source_kind: "local".to_owned(),
+        isrc: scanned.isrc.or_else(|| candidate.isrc.clone()),
+        spotify_url: candidate.spotify_url.clone(),
+        cover_url: candidate.cover_url.clone(),
+        external_url: None,
+    })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
